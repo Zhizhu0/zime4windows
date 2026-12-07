@@ -23,16 +23,20 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
+      - name: Run zime-server unit tests
         shell: pwsh
         run: |
           cargo test -p zime-server
-          cargo test -p zime-installer --lib
 
       - name: Build Windows installer
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
+
+      - name: Run zime-installer unit tests
+        shell: pwsh
+        run: |
+          cargo test -p zime-installer --lib
 
       - name: Generate SHA256 checksum
         shell: pwsh
