@@ -39,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File .\build_all.ps1
 - `dist\zime-server.exe`
 - `dist\zime-tsf.dll`
 
-### 2. 注册为 Windows 系统输入法（需以管理员身份运行 PowerShell）
+### 3. 注册为 Windows 系统输入法（需以管理员身份运行 PowerShell）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install_ime.ps1
@@ -51,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File .\install_ime.ps1
   - **设置**：可视化修改 `zime-core` 全部配置项并实时生效。
   - **软键盘**：打开/隐藏手机风格软键盘，输入归一化坐标并直接上屏。
 
-### 3. 快捷键说明
+### 4. 快捷键说明
 
 | 按键 | 作用 |
 | --- | --- |
@@ -65,7 +65,7 @@ powershell -ExecutionPolicy Bypass -File .\install_ime.ps1
 | `Backspace` / `Esc` | 优先撤销上一步部分选词，否则退格删除按键 / 取消组合 |
 | 单击 `Shift` 或左键托盘图标 | 切换混输模式 / 英文直出模式 |
 
-### 4. 卸载（管理员权限）
+### 5. 卸载（管理员权限）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall_ime.ps1
