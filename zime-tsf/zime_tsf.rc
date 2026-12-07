@@ -1,0 +1,4 @@
+#include "resource.h"
+
+IDI_ZIME_ICON    ICON "zime.ico"
+IDI_ZIME_EN_ICON ICON "zime_en.ico"

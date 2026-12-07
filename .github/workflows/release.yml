@@ -1,0 +1,63 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build ZIME-Setup-x64.exe
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          cargo test -p zime-server
+          cargo test -p zime-installer --lib
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $exe = "dist\ZIME-Setup-x64.exe"
+          if (-not (Test-Path $exe)) { throw "Missing build artifact: $exe" }
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          "$hash  ZIME-Setup-x64.exe" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii -NoNewline
+          Write-Host "ZIME-Setup-x64.exe SHA256: $hash"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/ZIME-Setup-x64.exe
+            dist/SHA256SUMS.txt
+
+      - name: Upload artifact (manual workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZIME-Setup-x64
+          path: |
+            dist/ZIME-Setup-x64.exe
+            dist/SHA256SUMS.txt

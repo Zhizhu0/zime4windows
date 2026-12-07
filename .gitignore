@@ -1,0 +1,35 @@
+# Local agent instructions & working notes (keep local only, do not push)
+AGENTS.md
+GEMINI.md
+PROGRESS.md
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# CMake / MSVC build artifacts
+/zime-tsf/build/
+/zime-tsf/zime.ico
+/zime-tsf/zime_en.ico
+
+# Built binaries & installers
+/dist/
+
+# Local runtime state, user data, logs & downloaded packs (never commit)
+/config/
+/data/
+/logs/
+/packs/
+
+# Local Cargo overrides (if any)
+/.cargo/
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.user
+*.suo
+.vscode/
+.idea/
