@@ -1222,12 +1222,27 @@ fn collect_visible_window_incremental(
                         continue;
                     };
                     let len = arr.Length().unwrap_or(0).max(0) as usize;
-                    let child_cap = len.min(256);
+                    // UIA `FindAllBuildCache(TreeScope_Children, &true_cond)` returns all logical
+                    // children of a scrollable list (e.g. WeChat chat history ordered oldest ->
+                    // newest), including offscreen scrolled-out items. Skip offscreen / out-of-view
+                    // children BEFORE counting toward `VISIBLE_CHILD_CAP` so visible items at ANY
+                    // scroll position (top, middle, or bottom) are never crowded out by offscreen
+                    // siblings, while keeping pathological huge lists bounded by `MAX_SCAN_CHILDREN`.
+                    const VISIBLE_CHILD_CAP: usize = 256;
+                    const MAX_SCAN_CHILDREN: usize = 2048;
+                    const HEAD_SCAN_CAP: usize = 256;
+                    let child_indices: Vec<usize> = if len <= MAX_SCAN_CHILDREN {
+                        (0..len).collect()
+                    } else {
+                        let tail_start = len - (MAX_SCAN_CHILDREN - HEAD_SCAN_CAP);
+                        (0..HEAD_SCAN_CAP).chain(tail_start..len).collect()
+                    };
 
-                    // Process ALL cached children of this popped container without breaking mid-loop:
-                    // properties are already cached in-process by `FindAllBuildCache`, and breaking
-                    // early would permanently drop remaining sibling subtrees!
-                    for i in 0..child_cap {
+                    let mut processed_visible = 0usize;
+                    for i in child_indices {
+                        if processed_visible >= VISIBLE_CHILD_CAP {
+                            break;
+                        }
                         let Ok(child) = arr.GetElement(i as i32) else {
                             continue;
                         };
@@ -1252,6 +1267,28 @@ fn collect_visible_window_incremental(
                             .CachedControlType()
                             .map(|c| c.0)
                             .unwrap_or(0);
+
+                        // Non-leaf containers whose bounding rect intersects the window (or 0x0
+                        // logical Qt/Electron wrappers) may still hold visible descendants even
+                        // when the wrapper itself reports `IsOffscreen=true`.
+                        let may_have_visible_descendants = depth + 1 < MAX_BFS_DEPTH
+                            && ct != UIA_TextControlTypeId.0
+                            && rc_opt
+                                .map(|rc| {
+                                    let w = rc.right - rc.left;
+                                    let h = rc.bottom - rc.top;
+                                    (w <= 0 && h <= 0)
+                                        || (rc.right > win.win_rect.left
+                                            && rc.left < win.win_rect.right
+                                            && rc.bottom > win.win_rect.top
+                                            && rc.top < win.win_rect.bottom)
+                                })
+                                .unwrap_or(true);
+
+                        if !vis_ok && !may_have_visible_descendants {
+                            continue;
+                        }
+                        processed_visible += 1;
 
                         let mut elem_id = path_hash;
                         hash_mix(&mut elem_id, &(i as u32).to_le_bytes());
@@ -1299,26 +1336,9 @@ fn collect_visible_window_incremental(
                             }
                         }
 
-                        // Push non-leaf visible/intersecting containers onto the incremental BFS
-                        // frontier. Do NOT prune logical containers on `is_offscreen` alone, as
-                        // Qt (WeChat 4.x) and Electron wrapper panes often report `IsOffscreen=true`
-                        // or 0x0 bounds even while their descendants are visibly rendered on screen.
-                        if depth + 1 < MAX_BFS_DEPTH && ct != UIA_TextControlTypeId.0 {
-                            let intersects_win = rc_opt
-                                .map(|rc| {
-                                    let w = rc.right - rc.left;
-                                    let h = rc.bottom - rc.top;
-                                    // Keep zero-rect logical containers (UIA panes often report 0x0)
-                                    (w <= 0 && h <= 0)
-                                        || (rc.right > win.win_rect.left
-                                            && rc.left < win.win_rect.right
-                                            && rc.bottom > win.win_rect.top
-                                            && rc.top < win.win_rect.bottom)
-                                })
-                                .unwrap_or(true);
-                            if intersects_win && cursor.frontier.len() < MAX_FRONTIER_SIZE {
-                                cursor.frontier.push_back((child, depth + 1, elem_id));
-                            }
+                        if may_have_visible_descendants && cursor.frontier.len() < MAX_FRONTIER_SIZE
+                        {
+                            cursor.frontier.push_back((child, depth + 1, elem_id));
                         }
                     }
                 }
