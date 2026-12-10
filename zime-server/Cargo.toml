@@ -1,6 +1,6 @@
 [package]
 name = "zime-server"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "ZIME for Windows - Pure Windows frontend host (TSF Named Pipe, Direct2D candidate bar & soft keyboard, tray menu, Win32 input hook & incremental UIA context capturer)"
 
