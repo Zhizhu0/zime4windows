@@ -20,8 +20,9 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation6, IUIAutomationElement, IUIAutomationTextPattern,
     TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
     TextUnit_Paragraph, TreeScope_Children, TreeScope_Descendants,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId,
+    UIA_NamePropertyId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
@@ -402,20 +403,30 @@ unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) 
         return BOOL(1);
     }
 
-    let visible_rects = subtract_occluders(clipped_rect, &state.occluders);
-    let visible_area: i64 = visible_rects.iter().map(|&r| rect_area(r)).sum();
+    // Skip untitled non-foreground helper windows (splash / phantom overlay frames) BEFORE
+    // adding to `state.occluders`, so transparent/DirectComposition fullscreen overlays without
+    // a title can never occlude and drop the user's real foreground window.
+    if title.is_empty() && !is_fg {
+        return BOOL(1);
+    }
+
+    let mut visible_rects = subtract_occluders(clipped_rect, &state.occluders);
+    let mut visible_area: i64 = visible_rects.iter().map(|&r| rect_area(r)).sum();
 
     if is_opaque {
         state.occluders.push(clipped_rect);
     }
 
     if visible_area < MIN_VISIBLE_WIN_AREA {
-        return BOOL(1);
-    }
-
-    // Skip untitled non-foreground helper windows (splash / phantom overlay frames)
-    if title.is_empty() && !is_fg {
-        return BOOL(1);
+        if is_fg {
+            // The active foreground window receiving user input must never be completely
+            // discarded due to an unrecognized fullscreen topmost overlay (e.g. watermark/HUD).
+            visible_rects = vec![clipped_rect];
+            visible_area = rect_area(clipped_rect);
+        }
+        if visible_area < MIN_VISIBLE_WIN_AREA {
+            return BOOL(1);
+        }
     }
 
     state.windows.push(VisibleWindow {
@@ -825,6 +836,7 @@ fn is_ui_boilerplate(s: &str) -> bool {
         "file" | "edit" | "view" | "window" | "help" | "selection" | "terminal" | "run" | "go"
             | "explore" | "playground" | "history" | "build" | "gallery" | "manage" | "dashboard"
             | "sidebar" | "settings" | "workspace" | "automations" | "search" | "close" | "cancel"
+            | "restore" | "minimize" | "maximize" | "system" | "reload" | "refresh" | "forward"
             | "submit" | "send" | "copy" | "paste" | "more" | "menu" | "home" | "back" | "next"
             | "beta" | "new" | "open" | "save" | "delete" | "share" | "profile" | "account"
             | "sign" | "login" | "logout" | "google" | "chrome" | "edge" | "microsoft"
@@ -1271,13 +1283,22 @@ fn collect_visible_window_incremental(
                         // Non-leaf containers whose bounding rect intersects the window (or 0x0
                         // logical Qt/Electron wrappers) may still hold visible descendants even
                         // when the wrapper itself reports `IsOffscreen=true`.
+                        // However, offscreen `0x0` virtualized list/tree/data rows (e.g. scrolled-out
+                        // WeChat 4.x Qt6 `ListItem`s) must NOT be treated as visible containers,
+                        // otherwise 256 offscreen rows exhaust `VISIBLE_CHILD_CAP` and truncate
+                        // the visible chat messages at the bottom of the list!
+                        let is_virtualized_item = ct == UIA_ListItemControlTypeId.0
+                            || ct == UIA_TreeItemControlTypeId.0
+                            || ct == UIA_DataItemControlTypeId.0;
                         let may_have_visible_descendants = depth + 1 < MAX_BFS_DEPTH
                             && ct != UIA_TextControlTypeId.0
                             && rc_opt
                                 .map(|rc| {
                                     let w = rc.right - rc.left;
                                     let h = rc.bottom - rc.top;
-                                    (w <= 0 && h <= 0)
+                                    let zero_wrapper =
+                                        w <= 0 && h <= 0 && !(is_offscreen && is_virtualized_item);
+                                    zero_wrapper
                                         || (rc.right > win.win_rect.left
                                             && rc.left < win.win_rect.right
                                             && rc.bottom > win.win_rect.top

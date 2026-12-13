@@ -159,6 +159,7 @@ pub struct CandidateViewState {
     pub last_touch: Option<TouchInfo>,
     pub active_scheme: String,
     pub active_layout: String,
+    pub ai_suggestion: Option<String>,
 }
 
 impl Default for CandidateViewState {
@@ -179,6 +180,7 @@ impl Default for CandidateViewState {
             last_touch: None,
             active_scheme: "小鹤".to_string(),
             active_layout: "qwerty".to_string(),
+            ai_suggestion: None,
         }
     }
 }

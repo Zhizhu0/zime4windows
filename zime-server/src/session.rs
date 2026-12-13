@@ -62,6 +62,7 @@ impl EngineManager {
     pub fn new_boot_shell() -> Result<(Self, SharedRuntime, PathBuf, PathBuf, PathBuf), String> {
         let (rt, app_root, packs_root, config_path) = ZimeRuntime::new_loading_shell()?;
         let shared_rt: SharedRuntime = Arc::new(Mutex::new(rt));
+        ZimeRuntime::bind_ai_callback(&shared_rt);
         let mgr = Self {
             runtime: shared_rt.clone(),
             active_session_id: 0,
@@ -209,6 +210,15 @@ impl EngineManager {
     pub fn select_page_candidate_external(&mut self, slot_in_page: usize) {
         let outcome = if let Ok(mut rt) = self.runtime.lock() {
             rt.select_page_slot(slot_in_page)
+        } else {
+            return;
+        };
+        self.deliver_external_outcome(outcome);
+    }
+
+    pub fn commit_ai_suggestion_external(&mut self) {
+        let outcome = if let Ok(mut rt) = self.runtime.lock() {
+            rt.commit_ai_or_top1()
         } else {
             return;
         };
@@ -802,6 +812,7 @@ fn adapt_view_state(rt: &ZimeRuntime, last_touch: Option<TouchInfo>) -> Candidat
         last_touch,
         active_scheme: rv.mode_badge,
         active_layout: rt.keyboard_layout().name.clone(),
+        ai_suggestion: rv.ai_suggestion,
     }
 }
 

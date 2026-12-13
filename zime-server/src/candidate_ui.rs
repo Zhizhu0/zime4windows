@@ -72,6 +72,7 @@ struct CandidateInner {
     engine: SharedEngine,
     state: CandidateViewState,
     cand_rects: Vec<HitRect>,
+    ai_rect: Option<HitRect>,
     prev_rect: Option<HitRect>,
     next_rect: Option<HitRect>,
     hover_cand: Option<usize>,
@@ -117,6 +118,7 @@ impl CandidateWindow {
                 engine,
                 state: CandidateViewState::default(),
                 cand_rects: Vec::new(),
+                ai_rect: None,
                 prev_rect: None,
                 next_rect: None,
                 hover_cand: None,
@@ -256,6 +258,17 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
     let preedit_str = format!("{}   {}", g.state.raw_display, tail_preview);
     let (preedit_w, _) = g.renderer.measure_text(&g.fmt_preedit, &preedit_str);
 
+    let ai_pill_label = g
+        .state
+        .ai_suggestion
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Tab ✦ {}", s));
+    let ai_pill_w = ai_pill_label
+        .as_deref()
+        .map(|lbl| g.renderer.measure_text(&g.fmt_badge, lbl).0 + 18.0)
+        .unwrap_or(0.0);
+
     let page_controls_w = if g.state.total_pages > 1 { 78.0 } else { 0.0 };
     let top_content_w = badge_w
         + if g.state.single_char_only { single_badge_w + 6.0 } else { 0.0 }
@@ -263,6 +276,7 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
         + committed_w
         + preedit_w
         + 18.0
+        + if ai_pill_w > 0.0 { ai_pill_w + 10.0 } else { 0.0 }
         + page_controls_w;
 
     // Measure candidates horizontally
@@ -308,8 +322,8 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
     // Pre-compute interactive hit rects before drawing so the draw closure only borrows `&g`.
     let top_y = shadow_pad + card_pad_y;
     let cand_y = top_y + top_row_h + divider_gap;
+    let right_edge = shadow_pad + card_w - card_pad_x;
     if g.state.total_pages > 1 {
-        let right_edge = shadow_pad + card_w - card_pad_x;
         g.prev_rect = Some(HitRect {
             left: right_edge - 74.0,
             top: top_y + 2.0,
@@ -325,6 +339,21 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
     } else {
         g.prev_rect = None;
         g.next_rect = None;
+    }
+    if ai_pill_w > 0.0 {
+        let ai_right = if let Some(prev_r) = g.prev_rect {
+            prev_r.left - 8.0
+        } else {
+            right_edge
+        };
+        g.ai_rect = Some(HitRect {
+            left: ai_right - ai_pill_w,
+            top: top_y + 2.0,
+            right: ai_right,
+            bottom: top_y + top_row_h - 2.0,
+        });
+    } else {
+        g.ai_rect = None;
     }
 
     let mut new_cand_rects = Vec::with_capacity(g.state.candidates.len());
@@ -572,6 +601,52 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
                 }
             }
 
+            // Dedicated Phase 3 AI suggestion pill (`Tab ✦ ...`) on the preedit row right before `<`
+            if let (Some(ai_r), Some(lbl)) = (g.ai_rect, ai_pill_label.as_deref()) {
+                let ai_bg = if dark {
+                    rgba(99, 102, 241, 0.24)
+                } else {
+                    rgba(99, 102, 241, 0.12)
+                };
+                let ai_border = if dark {
+                    rgba(129, 140, 248, 0.45)
+                } else {
+                    rgba(99, 102, 241, 0.35)
+                };
+                let ai_fg = if dark {
+                    rgba(199, 210, 254, 1.0)
+                } else {
+                    rgba(67, 56, 202, 1.0)
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ai_r.left,
+                        top: ai_r.top,
+                        right: ai_r.right,
+                        bottom: ai_r.bottom,
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                if let Ok(bg_b) = rt.CreateSolidColorBrush(&ai_bg, None) {
+                    rt.FillRoundedRectangle(&rr, &bg_b);
+                }
+                if let Ok(bd_b) = rt.CreateSolidColorBrush(&ai_border, None) {
+                    rt.DrawRoundedRectangle(&rr, &bd_b, 1.0, None);
+                }
+                if let Ok(fg_b) = rt.CreateSolidColorBrush(&ai_fg, None) {
+                    draw_text_in_rect(
+                        rt,
+                        dwrite,
+                        &g.fmt_badge,
+                        lbl,
+                        &rr.rect,
+                        &fg_b.into(),
+                        false,
+                    );
+                }
+            }
+
             // Page controls (< 1/3 >) on top right
             if let (Some(prev_r), Some(next_r)) = (g.prev_rect, g.next_rect) {
                 let page_col = if dark {
@@ -797,6 +872,8 @@ unsafe extern "system" fn cand_wnd_proc(
                     let dy = my / g.dpi_scale;
                     if let Some(slot) = g.cand_rects.iter().position(|r| r.contains(dx, dy)) {
                         Some((g.engine.clone(), 0, slot))
+                    } else if g.ai_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
+                        Some((g.engine.clone(), 2, 0))
                     } else if g.prev_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
                         Some((g.engine.clone(), -1, 0))
                     } else if g.next_rect.map(|r| r.contains(dx, dy)).unwrap_or(false) {
@@ -812,6 +889,7 @@ unsafe extern "system" fn cand_wnd_proc(
                     if let Ok(mut mgr) = eng.lock() {
                         match kind {
                             0 => mgr.select_page_candidate_external(slot),
+                            2 => mgr.commit_ai_suggestion_external(),
                             -1 => mgr.turn_page_external(-1),
                             1 => mgr.turn_page_external(1),
                             _ => {}
