@@ -69,7 +69,7 @@ pub fn open_settings_window(port: u16) {
         let _ = Command::new(edge)
             .arg(format!("--app={}", url))
             .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--window-size=1140,780")
+            .arg("--window-size=1220,820")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .spawn();
