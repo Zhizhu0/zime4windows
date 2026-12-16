@@ -13,21 +13,25 @@ mod win_settings;
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -164,6 +168,15 @@ fn main() {
 
     let open_settings_on_start = args.iter().any(|a| a == "--settings");
     let open_softkb_on_start = args.iter().any(|a| a == "--softkb");
+    let register_tip = args.iter().any(|a| a == "--register-tip");
+    let register_tip_only = args.iter().any(|a| a == "--register-tip-only");
+
+    if register_tip || register_tip_only {
+        let _ = register_user_tsf_tip();
+        if register_tip_only {
+            return;
+        }
+    }
 
     if open_settings_on_start || open_softkb_on_start {
         let mut forwarded = false;
@@ -178,6 +191,13 @@ fn main() {
         }
     }
 
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("Unhandled panic: {}", info);
+        logger::log_line("PANIC", &msg);
+        write_fallback_boot_log("PANIC", &msg);
+    }));
+
+    let single_instance_mutex: HANDLE;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -185,6 +205,9 @@ fn main() {
         let mutex_res = CreateMutexW(None, true, w!("Local\\ZimeImeServerSingleInstance"));
         let already_running = mutex_res.is_err() || GetLastError() == ERROR_ALREADY_EXISTS;
         if already_running {
+            if let Ok(h) = mutex_res {
+                let _ = CloseHandle(h);
+            }
             let mut pipe_ok = false;
             if open_settings_on_start || open_softkb_on_start {
                 for _ in 0..5 {
@@ -199,7 +222,7 @@ fn main() {
                         pipe_ok = true;
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(80));
                 }
             }
             if !pipe_ok {
@@ -224,6 +247,7 @@ fn main() {
             }
             return;
         }
+        single_instance_mutex = mutex_res.unwrap_or_default();
     }
 
     // Instant cold-start shell via zime-runtime; load dictionaries & N-gram LMs in background!
@@ -231,7 +255,14 @@ fn main() {
         match EngineManager::new_boot_shell() {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("ZIME Engine boot shell error: {}", e);
+                let msg = format!("ZIME Engine boot shell error: {}", e);
+                eprintln!("{}", msg);
+                write_fallback_boot_log("BOOT-ERR", &msg);
+                unsafe {
+                    if !single_instance_mutex.is_invalid() {
+                        let _ = CloseHandle(single_instance_mutex);
+                    }
+                }
                 return;
             }
         };
@@ -242,9 +273,17 @@ fn main() {
     // Start Named Pipe server immediately for zime-tsf.dll
     pipe_server::start_pipe_server(shared_engine.clone());
 
-    let host_hwnd = match create_host_window() {
+    let host_hwnd = match retry_boot_init("create_host_window", create_host_window) {
         Ok(h) => h,
-        Err(_) => return,
+        Err(e) => {
+            logger::log_line("BOOT-ERR", &format!("create_host_window failed permanently: {}", e));
+            unsafe {
+                if !single_instance_mutex.is_invalid() {
+                    let _ = CloseHandle(single_instance_mutex);
+                }
+            }
+            return;
+        }
     };
 
     let eq_clone = event_queue.clone();
@@ -299,13 +338,33 @@ fn main() {
         mgr.set_context_trigger(Arc::new(move |force| cap_clone.trigger(force)));
     }
 
-    let candidate_win = match CandidateWindow::new(shared_engine.clone()) {
+    let candidate_win = match retry_boot_init("CandidateWindow::new", || {
+        CandidateWindow::new(shared_engine.clone())
+    }) {
         Ok(w) => w,
-        Err(_) => return,
+        Err(e) => {
+            logger::log_line("BOOT-ERR", &format!("CandidateWindow::new failed permanently: {}", e));
+            unsafe {
+                if !single_instance_mutex.is_invalid() {
+                    let _ = CloseHandle(single_instance_mutex);
+                }
+            }
+            return;
+        }
     };
-    let soft_kb_win = match SoftKeyboardWindow::new(shared_engine.clone()) {
+    let soft_kb_win = match retry_boot_init("SoftKeyboardWindow::new", || {
+        SoftKeyboardWindow::new(shared_engine.clone())
+    }) {
         Ok(w) => w,
-        Err(_) => return,
+        Err(e) => {
+            logger::log_line("BOOT-ERR", &format!("SoftKeyboardWindow::new failed permanently: {}", e));
+            unsafe {
+                if !single_instance_mutex.is_invalid() {
+                    let _ = CloseHandle(single_instance_mutex);
+                }
+            }
+            return;
+        }
     };
 
     let app_state = Box::new(AppUiState {
@@ -366,6 +425,92 @@ fn main() {
         }
         let _ = ll_thread.join();
         let _ = Box::from_raw(state_ptr);
+        if !single_instance_mutex.is_invalid() {
+            let _ = CloseHandle(single_instance_mutex);
+        }
+    }
+}
+
+/// Retry transient early-login initialization failures (e.g. D3D11/D2D/DirectWrite or desktop
+/// subsystem still initializing right after Windows sign-in) with exponential backoff.
+fn retry_boot_init<T, F>(step: &str, mut f: F) -> Result<T, String>
+where
+    F: FnMut() -> Result<T, String>,
+{
+    let delays_ms = [250u64, 500, 1000, 1500, 2000];
+    let mut last_err = String::new();
+    for attempt in 0..=delays_ms.len() {
+        match f() {
+            Ok(v) => {
+                if attempt > 0 {
+                    logger::log_line(
+                        "BOOT",
+                        &format!("{} succeeded on retry attempt {}", step, attempt),
+                    );
+                }
+                return Ok(v);
+            }
+            Err(e) => {
+                logger::log_line(
+                    "BOOT-WARN",
+                    &format!("{} attempt {} failed: {}", step, attempt + 1, e),
+                );
+                last_err = e;
+                if let Some(&ms) = delays_ms.get(attempt) {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Persist ZIME's TSF profile into the current interactive user's Windows 10/11 language list
+/// (`HKCU\Control Panel\International\User Profile\zh-Hans-CN` and CTF SortOrder) via `input.dll`.
+fn register_user_tsf_tip() -> bool {
+    const TIP_ID: PCWSTR =
+        w!("0804:{7B84F2C1-4E93-4D6A-9A2E-5C1F8B7D3E10}{7B84F2C1-4E93-4D6A-9A2E-5C1F8B7D3E11}");
+    type InstallLayoutOrTipFn = unsafe extern "system" fn(PCWSTR, u32) -> i32;
+    type InstallLayoutOrTipUserRegFn =
+        unsafe extern "system" fn(PCWSTR, PCWSTR, PCWSTR, PCWSTR, u32) -> i32;
+
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("input.dll")) else {
+            return false;
+        };
+        let mut ok = false;
+        if let Some(proc) = GetProcAddress(hmod, s!("InstallLayoutOrTip")) {
+            let f: InstallLayoutOrTipFn = std::mem::transmute(proc);
+            ok = f(TIP_ID, 0) != 0;
+        }
+        if !ok {
+            if let Some(proc) = GetProcAddress(hmod, s!("InstallLayoutOrTipUserReg")) {
+                let f: InstallLayoutOrTipUserRegFn = std::mem::transmute(proc);
+                ok = f(
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    TIP_ID,
+                    0,
+                ) != 0;
+            }
+        }
+        let _ = FreeLibrary(hmod);
+        ok
+    }
+}
+
+fn write_fallback_boot_log(tag: &str, msg: &str) {
+    let log_path = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|la| PathBuf::from(la).join("ZIME").join("logs").join("zime.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("zime-boot-error.log"));
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "[FALLBACK][{}] {}", tag, msg);
     }
 }
 

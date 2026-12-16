@@ -9,6 +9,40 @@
 namespace {
 
 constexpr wchar_t kImeDesc[] = L"ZIME 无模式智能输入法";
+constexpr wchar_t kZimeLayoutOrTipId[] =
+    L"0804:{7B84F2C1-4E93-4D6A-9A2E-5C1F8B7D3E10}{7B84F2C1-4E93-4D6A-9A2E-5C1F8B7D3E11}";
+
+constexpr DWORD kIlotUninstall = 0x00000001;
+
+using PfnInstallLayoutOrTip = BOOL(WINAPI*)(LPCWSTR psz, DWORD dwFlags);
+using PfnInstallLayoutOrTipUserReg = BOOL(WINAPI*)(
+    LPCWSTR pszUserReg,
+    LPCWSTR pszSystemReg,
+    LPCWSTR pszSoftwareReg,
+    LPCWSTR psz,
+    DWORD dwFlags);
+
+// Register or unregister the TIP in the Windows 8/10/11 per-user language profile
+// (HKCU\Control Panel\International\User Profile\zh-Hans-CN & CTF SortOrder) so it
+// survives system reboots and appears reliably in Win+Space / Settings.
+void SyncUserLayoutOrTip(bool install) {
+    HMODULE hInput = LoadLibraryW(L"input.dll");
+    if (!hInput) return;
+
+    const DWORD flags = install ? 0 : kIlotUninstall;
+    bool ok = false;
+    if (auto pfn = reinterpret_cast<PfnInstallLayoutOrTip>(
+            GetProcAddress(hInput, "InstallLayoutOrTip"))) {
+        ok = (pfn(kZimeLayoutOrTipId, flags) != FALSE);
+    }
+    if (!ok) {
+        if (auto pfnUser = reinterpret_cast<PfnInstallLayoutOrTipUserReg>(
+                GetProcAddress(hInput, "InstallLayoutOrTipUserReg"))) {
+            pfnUser(nullptr, nullptr, nullptr, kZimeLayoutOrTipId, flags);
+        }
+    }
+    FreeLibrary(hInput);
+}
 
 // Categories required for full Windows 11 Desktop + UWP/AppContainer + Taskbar Systray + Composition Underline support
 const GUID kCategories[] = {
@@ -140,10 +174,14 @@ HRESULT RegisterServer() {
     if (FAILED(hr)) return hr;
 
     hr = RegisterCategories();
-    return hr;
+    if (FAILED(hr)) return hr;
+
+    SyncUserLayoutOrTip(true);
+    return S_OK;
 }
 
 HRESULT UnregisterServer() {
+    SyncUserLayoutOrTip(false);
     UnregisterCategories();
     UnregisterProfiles();
     UnregisterComClsid();

@@ -44,9 +44,9 @@ if ($proc.ExitCode -ne 0) {
 Write-Host "=== [4/4] 启动 ZIME 后台引擎与托盘服务 ===" -ForegroundColor Cyan
 $CfgPath = Join-Path $Root "config\zime_config.json"
 if (Test-Path $CfgPath) {
-    Start-Process -FilePath $ServerExe
+    Start-Process -FilePath $ServerExe -ArgumentList "--register-tip"
 } else {
-    Start-Process -FilePath $ServerExe -ArgumentList "--settings"
+    Start-Process -FilePath $ServerExe -ArgumentList "--register-tip", "--settings"
 }
 
 Write-Host ""

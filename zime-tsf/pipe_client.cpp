@@ -245,12 +245,21 @@ void ZimePipeClient::TryLaunchServer() {
 
     for (const auto& exe : candidates) {
         if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::wstring workDir = exe;
+            auto slash = workDir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                workDir.resize(slash);
+            } else {
+                workDir.clear();
+            }
+
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
             std::wstring cmd = L"\"" + exe + L"\"";
             if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                               DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                               DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr,
+                               workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
                 g_launchSucceeded = true;
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);

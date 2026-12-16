@@ -372,8 +372,15 @@ fn call_dll_reg_entry(dll_path: &Path, entry_name: &str) -> Result<(), String> {
 }
 
 /// Remove a binary file; if locked by another process (common for loaded TSF IME DLLs),
-/// rename it to `<name>.old.<ts>` and schedule Windows deletion on next reboot.
-pub fn remove_or_schedule_delete(path: &Path, log: &mut dyn FnMut(&str)) {
+/// rename it to `<name>.old.<ts>` and schedule Windows deletion of the `.old.*` copy on next reboot.
+///
+/// IMPORTANT: Never schedule `MOVEFILE_DELAY_UNTIL_REBOOT` on the original path when `allow_delete_in_place`
+/// is false (i.e. during install/upgrade), otherwise Windows would delete the newly written binary after reboot!
+pub fn remove_or_schedule_delete(
+    path: &Path,
+    allow_delete_in_place: bool,
+    log: &mut dyn FnMut(&str),
+) {
     if !path.exists() {
         return;
     }
@@ -398,18 +405,31 @@ pub fn remove_or_schedule_delete(path: &Path, log: &mut dyn FnMut(&str)) {
             "文件正被其他应用占用，已重命名为 {} 并计划重启后自动清理。",
             renamed.file_name().unwrap_or_default().to_string_lossy()
         ));
-        renamed
+        Some(renamed)
+    } else if allow_delete_in_place {
+        Some(path.to_path_buf())
     } else {
-        path.to_path_buf()
+        log(&format!(
+            "警告: 无法移除或重命名被占用的文件 {}（将尝试直接覆盖写入）",
+            path.display()
+        ));
+        None
     };
-    let w = wide_null(&target_to_schedule.to_string_lossy());
-    unsafe {
-        let _ = MoveFileExW(PCWSTR(w.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+    if let Some(target) = target_to_schedule {
+        let w = wide_null(&target.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(PCWSTR(w.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
     }
 }
 
 /// Remove ONLY ZIME program binaries from `dir` — NEVER deletes user files (`config/`, `data/`, `packs/`, `logs/`, etc.)!
-pub fn cleanup_program_binaries_only(dir: &Path, skip_path: Option<&Path>, log: &mut dyn FnMut(&str)) {
+pub fn cleanup_program_binaries_only(
+    dir: &Path,
+    skip_path: Option<&Path>,
+    allow_delete_in_place: bool,
+    log: &mut dyn FnMut(&str),
+) {
     if !dir.exists() {
         return;
     }
@@ -428,7 +448,7 @@ pub fn cleanup_program_binaries_only(dir: &Path, skip_path: Option<&Path>, log: 
     for fname in ["zime-tsf.dll", "zime-server.exe", UNINSTALL_EXE_NAME] {
         let p = dir.join(fname);
         if p.exists() && !is_skipped(&p) {
-            remove_or_schedule_delete(&p, log);
+            remove_or_schedule_delete(&p, allow_delete_in_place, log);
         }
     }
 
@@ -751,16 +771,16 @@ pub fn uninstall_previous_version(
 
     let current_exe = std::env::current_exe().ok().map(clean_path);
     for dir in &old_dirs {
+        let same_as_target = target_new_install_dir
+            .map(|t| dir.eq_ignore_ascii_case(&clean_path(t.to_path_buf())))
+            .unwrap_or(false);
         log(&format!(
             "正在清理旧版程序二进制文件（保留全部用户文件）: {}",
             dir.display()
         ));
-        cleanup_program_binaries_only(dir, current_exe.as_deref(), log);
+        cleanup_program_binaries_only(dir, current_exe.as_deref(), !same_as_target, log);
 
         // Remove old directory ONLY if completely empty and not the new install target
-        let same_as_target = target_new_install_dir
-            .map(|t| dir.eq_ignore_ascii_case(&clean_path(t.to_path_buf())))
-            .unwrap_or(false);
         if !same_as_target {
             let _ = fs::remove_dir(dir);
         }
@@ -828,10 +848,10 @@ pub fn run_install(
     // Handle locked existing files gracefully before writing fresh payloads
     let mut log_write = |msg: &str| on_progress(p(45), Some(msg), None);
     if target_dll.exists() {
-        remove_or_schedule_delete(&target_dll, &mut log_write);
+        remove_or_schedule_delete(&target_dll, false, &mut log_write);
     }
     if target_server.exists() {
-        remove_or_schedule_delete(&target_server, &mut log_write);
+        remove_or_schedule_delete(&target_server, false, &mut log_write);
     }
 
     on_progress(p(48), Some("正在释放 zime-server.exe 与 zime-tsf.dll..."), None);
@@ -960,14 +980,17 @@ pub fn run_install(
     if opts.launch_after_install {
         let has_config = data_dir.join("config").join("zime_config.json").exists();
         let launch_args = if opts.open_settings_on_launch || !has_config {
-            "--settings"
+            "--register-tip --settings"
         } else {
-            ""
+            "--register-tip"
         };
-        on_progress(96, Some("正在以普通用户权限启动 ZIME 后台服务..."), Some(""));
+        on_progress(96, Some("正在以普通用户权限注册语言列表并启动 ZIME 后台服务..."), Some(""));
         if let Err(e) = launch_de_elevated(&target_server, launch_args, &install_dir) {
             on_progress(98, Some(&format!("提示: 自动启动服务失败: {}（可手动启动）", e)), None);
         }
+    } else {
+        on_progress(96, Some("正在以普通用户权限注册 Windows 语言列表..."), Some(""));
+        let _ = launch_de_elevated(&target_server, "--register-tip-only", &install_dir);
     }
 
     on_progress(
@@ -1075,7 +1098,7 @@ mod tests {
         fs::write(tmp.join("my_notes.txt"), b"user-file").unwrap();
 
         let mut logs = Vec::new();
-        cleanup_program_binaries_only(&tmp, None, &mut |m| logs.push(m.to_string()));
+        cleanup_program_binaries_only(&tmp, None, true, &mut |m| logs.push(m.to_string()));
 
         assert!(!tmp.join("zime-server.exe").exists());
         assert!(!tmp.join("zime-tsf.dll").exists());
