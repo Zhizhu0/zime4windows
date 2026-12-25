@@ -50,10 +50,11 @@ impl PlatformSettingsHooks for WindowsSettingsHooks {
         (self.on_toggle_soft_kb)();
     }
 
-    fn open_skin_editor(&self) {
+    fn open_skin_editor(&self, skin_id: Option<&str>) {
         let port = self.settings_port.load(Ordering::Relaxed);
         if port != 0 {
-            open_url_app_window(&format!("http://127.0.0.1:{}/skin-editor", port), 1360, 860);
+            let url = build_skin_editor_url(port, skin_id);
+            open_url_app_window(&url, 1360, 860);
         }
     }
 
@@ -331,6 +332,17 @@ struct SavedWindowPlacement {
 const PLACEMENT_FILE_NAME: &str = "zime_window_placement.json";
 const MIN_WIN_WIDTH: i32 = 480;
 const MIN_WIN_HEIGHT: i32 = 360;
+
+fn build_skin_editor_url(port: u16, skin_id: Option<&str>) -> String {
+    match skin_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!(
+            "http://127.0.0.1:{}/skin-editor?id={}",
+            port,
+            zime_runtime::skin_api::url_encode(id)
+        ),
+        None => format!("http://127.0.0.1:{}/skin-editor", port),
+    }
+}
 
 fn classify_app_window(url: &str) -> (&'static str, &'static str) {
     if url.contains("/skin-editor") {
@@ -690,6 +702,18 @@ mod tests {
         save_window_placement(&dir, "settings", p);
         assert_eq!(load_window_placement(&dir, "settings"), Some(p));
         assert_eq!(load_window_placement(&dir, "skin_editor"), None);
+        assert_eq!(
+            super::build_skin_editor_url(12345, None),
+            "http://127.0.0.1:12345/skin-editor"
+        );
+        assert_eq!(
+            super::build_skin_editor_url(12345, Some("shorekeeper-01")),
+            "http://127.0.0.1:12345/skin-editor?id=shorekeeper-01"
+        );
+        assert_eq!(
+            super::build_skin_editor_url(12345, Some("我的 皮肤&1")),
+            "http://127.0.0.1:12345/skin-editor?id=%E6%88%91%E7%9A%84%20%E7%9A%AE%E8%82%A4%261"
+        );
 
         // Still on left secondary monitor (`[-1920, 0, 0, 1040]`): preserve exact negative coords.
         let kept = clamp_placement_to_work_area(p, (-1920, 0, 0, 1040));
