@@ -127,6 +127,10 @@ impl D2dRenderer {
         measure_text_with_emoji(&self.dwrite, fmt, text)
     }
 
+    pub fn dwrite(&self) -> &IDWriteFactory {
+        &self.dwrite
+    }
+
     /// Render into a premultiplied BGRA8 buffer of `(px_w * px_h * 4)` bytes.
     pub fn render_to_bgra<F>(
         &self,

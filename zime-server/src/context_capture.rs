@@ -1014,7 +1014,14 @@ fn get_window_title(hwnd: HWND) -> String {
     }
 }
 
+fn is_password_element(elem: &IUIAutomationElement) -> bool {
+    unsafe { elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) }
+}
+
 fn extract_focused_left(elem: &IUIAutomationElement) -> String {
+    if is_password_element(elem) {
+        return String::new();
+    }
     unsafe {
         let Ok(unk) = elem.GetCurrentPattern(UIA_TextPatternId) else {
             return String::new();
@@ -1390,23 +1397,25 @@ fn collect_visible_window_incremental(
         let mut best_doc: Option<IUIAutomationElement> = None;
         if need_uia_left || (win.is_foreground && need_doc_fallback) {
             if let Ok(focused) = uia.GetFocusedElement() {
-                if need_uia_left {
-                    uia_left = extract_focused_left(&focused);
-                }
-                if need_doc_fallback {
-                    if let Ok(walker) = uia.ControlViewWalker() {
-                        let mut cur = focused;
-                        for _ in 0..12 {
-                            if let Ok(ct) = cur.CurrentControlType() {
-                                if ct == UIA_DocumentControlTypeId {
-                                    best_doc = Some(cur.clone());
+                if !is_password_element(&focused) {
+                    if need_uia_left {
+                        uia_left = extract_focused_left(&focused);
+                    }
+                    if need_doc_fallback {
+                        if let Ok(walker) = uia.ControlViewWalker() {
+                            let mut cur = focused;
+                            for _ in 0..12 {
+                                if let Ok(ct) = cur.CurrentControlType() {
+                                    if ct == UIA_DocumentControlTypeId {
+                                        best_doc = Some(cur.clone());
+                                        break;
+                                    }
+                                }
+                                if let Ok(parent) = walker.GetParentElement(&cur) {
+                                    cur = parent;
+                                } else {
                                     break;
                                 }
-                            }
-                            if let Ok(parent) = walker.GetParentElement(&cur) {
-                                cur = parent;
-                            } else {
-                                break;
                             }
                         }
                     }

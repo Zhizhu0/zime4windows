@@ -46,6 +46,16 @@ void ZimeLangBarItem::SetPassthrough(bool passthrough) {
     }
 }
 
+void ZimeLangBarItem::SetDisabled(bool disabled) {
+    if (m_disabled == disabled) {
+        return;
+    }
+    m_disabled = disabled;
+    if (m_sink) {
+        m_sink->OnUpdate(TF_LBI_STATUS | TF_LBI_ICON | TF_LBI_TOOLTIP);
+    }
+}
+
 STDMETHODIMP ZimeLangBarItem::QueryInterface(REFIID riid, void** ppvObj) {
     if (!ppvObj) return E_INVALIDARG;
     *ppvObj = nullptr;
@@ -82,7 +92,7 @@ STDMETHODIMP ZimeLangBarItem::GetInfo(TF_LANGBARITEMINFO* pInfo) {
 
 STDMETHODIMP ZimeLangBarItem::GetStatus(DWORD* pdwStatus) {
     if (!pdwStatus) return E_INVALIDARG;
-    *pdwStatus = 0;
+    *pdwStatus = m_disabled ? TF_LBI_STATUS_DISABLED : 0;
     return S_OK;
 }
 
@@ -92,9 +102,11 @@ STDMETHODIMP ZimeLangBarItem::Show(BOOL /*fShow*/) {
 
 STDMETHODIMP ZimeLangBarItem::GetTooltipString(BSTR* pbstrToolTip) {
     if (!pbstrToolTip) return E_INVALIDARG;
-    const wchar_t* tip = m_passthrough
-        ? L"ZIME 输入法（直出模式）- 左键切换，右键菜单"
-        : L"ZIME 无模式智能输入法 - 左键切换，右键菜单";
+    const wchar_t* tip = m_disabled
+        ? L"ZIME 输入法（当前输入框已禁用或处于密码框）"
+        : (m_passthrough
+            ? L"ZIME 输入法（直出模式）- 左键切换，右键菜单"
+            : L"ZIME 无模式智能输入法 - 左键切换，右键菜单");
     *pbstrToolTip = SysAllocString(tip);
     return *pbstrToolTip ? S_OK : E_OUTOFMEMORY;
 }

@@ -3,12 +3,20 @@
 #include "globals.h"
 #include "langbar.h"
 
+#include <inputscope.h>
+#include <shlwapi.h>
+
+#include <memory>
 #include <new>
 
 namespace {
 
 constexpr wchar_t kSyncWndClass[] = L"ZimeTsfSyncMsgWndClass";
 constexpr UINT_PTR kBootRetryTimerId = 101;
+// GUID_PROP_INPUTSCOPE ({1713DD5A-68E7-4A5B-9AF6-592A595C778D}), not exported by uuid.lib in all SDKs.
+constexpr GUID kGuidPropInputScope = {
+    0x1713dd5a, 0x68e7, 0x4a5b, { 0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d }
+};
 std::atomic<uint64_t> g_nextSessionId{ 1 };
 
 bool GetCompartmentDWORD(IUnknown* obj, REFGUID guid, DWORD* outVal) {
@@ -80,6 +88,37 @@ void UnadviseCompartmentSink(ITfCompartmentMgr* compMgr, REFGUID guid, DWORD* co
         comp->Release();
     }
     *cookie = TF_INVALID_COOKIE;
+}
+
+bool IsHwndPasswordEdit(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t cls[64] = {};
+    int len = GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+    if (len <= 0) return false;
+    // ES_PASSWORD (0x0020) is only defined for EDIT / RichEdit control classes.
+    // Other window classes reuse bit 0x0020 (e.g. BS_LEFTTEXT, SS_RIGHTJUST, LBS_OWNERDRAWVARIABLE).
+    bool isEditClass = (_wcsicmp(cls, L"Edit") == 0) || (StrStrIW(cls, L"RichEdit") != nullptr);
+    if (!isEditClass) return false;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    return (style & ES_PASSWORD) != 0;
+}
+
+bool IsFocusedHwndPassword() {
+    HWND hwnd = GetFocus();
+    if (!hwnd) {
+        GUITHREADINFO gui{};
+        gui.cbSize = sizeof(gui);
+        if (GetGUIThreadInfo(GetCurrentThreadId(), &gui)) {
+            hwnd = gui.hwndFocus;
+        }
+    }
+    return IsHwndPasswordEdit(hwnd);
+}
+
+bool IsContextCompartmentDisabled(IUnknown* obj) {
+    DWORD val = 0;
+    return (GetCompartmentDWORD(obj, GUID_COMPARTMENT_KEYBOARD_DISABLED, &val) && val != 0)
+        || (GetCompartmentDWORD(obj, GUID_COMPARTMENT_EMPTYCONTEXT, &val) && val != 0);
 }
 
 // Helper: query caret screen rect inside an active edit session and forward to zime-server
@@ -339,6 +378,122 @@ public:
     }
 };
 
+struct PasswordQueryResult {
+    std::atomic<bool> queried{ false };
+    std::atomic<bool> isPassword{ false };
+};
+
+bool CheckVariantHasPasswordScope(const VARIANT& var) {
+    if (var.vt != VT_UNKNOWN || !var.punkVal) return false;
+    bool isPwd = false;
+    ITfInputScope* inputScope = nullptr;
+    if (SUCCEEDED(var.punkVal->QueryInterface(IID_ITfInputScope, reinterpret_cast<void**>(&inputScope))) && inputScope) {
+        InputScope* scopes = nullptr;
+        UINT count = 0;
+        if (SUCCEEDED(inputScope->GetInputScopes(&scopes, &count)) && scopes) {
+            for (UINT i = 0; i < count; ++i) {
+                if (scopes[i] == IS_PASSWORD || scopes[i] == IS_NUMERIC_PASSWORD) {
+                    isPwd = true;
+                    break;
+                }
+            }
+            CoTaskMemFree(scopes);
+        }
+        inputScope->Release();
+    }
+    return isPwd;
+}
+
+bool CheckReadOnlyPropHasPasswordScope(ITfReadOnlyProperty* prop, TfEditCookie ec, ITfRange* range) {
+    if (!prop || !range) return false;
+    VARIANT var;
+    VariantInit(&var);
+    HRESULT hrVal = prop->GetValue(ec, range, &var);
+    if (SUCCEEDED(hrVal) && var.vt == VT_UNKNOWN && var.punkVal) {
+        const bool isPwd = CheckVariantHasPasswordScope(var);
+        VariantClear(&var);
+        return isPwd;
+    }
+    VariantClear(&var);
+
+    // Fallback: enumerate property ranges covering `range` (works on both ITfReadOnlyProperty and ITfProperty).
+    bool isPwd = false;
+    IEnumTfRanges* enumRanges = nullptr;
+    if (SUCCEEDED(prop->EnumRanges(ec, &enumRanges, range)) && enumRanges) {
+        ITfRange* scopeRange = nullptr;
+        ULONG got = 0;
+        if (SUCCEEDED(enumRanges->Next(1, &scopeRange, &got)) && got > 0 && scopeRange) {
+            VariantInit(&var);
+            if (SUCCEEDED(prop->GetValue(ec, scopeRange, &var))) {
+                isPwd = CheckVariantHasPasswordScope(var);
+            }
+            VariantClear(&var);
+            scopeRange->Release();
+        }
+        enumRanges->Release();
+    }
+    return isPwd;
+}
+
+// Read-only synchronous edit session querying GUID_PROP_INPUTSCOPE for IS_PASSWORD / IS_NUMERIC_PASSWORD
+// (used by Chromium, Edge, Firefox, Electron, WebView2, WinUI 3 / UWP, and WPF password inputs).
+class InputScopeQueryEditSession : public BaseEditSession {
+public:
+    InputScopeQueryEditSession(ZimeTextService* svc, ITfContext* ctx, std::shared_ptr<PasswordQueryResult> result)
+        : BaseEditSession(svc, ctx), m_result(std::move(result)) {}
+
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        bool isPwd = false;
+        ITfRange* selRange = nullptr;
+        TF_SELECTION sel{};
+        ULONG fetched = 0;
+        if (SUCCEEDED(m_ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0 && sel.range) {
+            selRange = sel.range;
+        }
+        ITfRange* startRange = nullptr;
+        if (!selRange) {
+            m_ctx->GetStart(ec, &startRange);
+        }
+        ITfRange* targetRange = selRange ? selRange : startRange;
+
+        if (targetRange) {
+            // 1. Primary path: ITfContext::GetAppProperty returns application-supplied properties
+            //    exposed via ITextStoreACP::RetrieveRequestedAttrs (Chromium/Edge/Firefox/Electron/WPF/WinUI).
+            ITfReadOnlyProperty* appProp = nullptr;
+            if (SUCCEEDED(m_ctx->GetAppProperty(kGuidPropInputScope, &appProp)) && appProp) {
+                isPwd = CheckReadOnlyPropHasPasswordScope(appProp, ec, targetRange);
+                if (!isPwd && selRange) {
+                    ITfRange* docStart = nullptr;
+                    if (SUCCEEDED(m_ctx->GetStart(ec, &docStart)) && docStart) {
+                        isPwd = CheckReadOnlyPropHasPasswordScope(appProp, ec, docStart);
+                        docStart->Release();
+                    }
+                }
+                appProp->Release();
+            }
+            // 2. Fallback path: TIP-stored property for hosts that attach InputScope via ITfProperty.
+            if (!isPwd) {
+                ITfProperty* tipProp = nullptr;
+                if (SUCCEEDED(m_ctx->GetProperty(kGuidPropInputScope, &tipProp)) && tipProp) {
+                    isPwd = CheckReadOnlyPropHasPasswordScope(tipProp, ec, targetRange);
+                    tipProp->Release();
+                }
+            }
+        }
+
+        if (selRange) selRange->Release();
+        if (startRange) startRange->Release();
+        if (m_result) {
+            m_result->isPassword.store(isPwd, std::memory_order_relaxed);
+            m_result->queried.store(true, std::memory_order_release);
+        }
+        return S_OK;
+    }
+
+private:
+    std::shared_ptr<PasswordQueryResult> m_result;
+};
+
 } // namespace
 
 ZimeTextService::ZimeTextService() {
@@ -416,22 +571,25 @@ STDMETHODIMP ZimeTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWO
         Deactivate();
         return E_FAIL;
     }
-    // Ensure GUID_COMPARTMENT_KEYBOARD_OPENCLOSE starts open for normal apps (Windows 10/11
+    // Ensure GUID_COMPARTMENT_KEYBOARD_OPENCLOSE starts open for normal editable apps (Windows 10/11
     // may leave it 0 on fresh thread activation), BEFORE advising the compartment sink so we
     // only react to subsequent external ImmSetOpenStatus(FALSE) calls from games/remote apps.
-    if (!IsKeyboardOpen()) {
+    ITfDocumentMgr* docMgr = nullptr;
+    const bool hasDoc = SUCCEEDED(m_threadMgr->GetFocus(&docMgr)) && docMgr != nullptr;
+    const bool focusDisabled = hasDoc && IsDocumentDisabled(docMgr);
+    if (!focusDisabled && !IsKeyboardOpen()) {
         SetKeyboardOpen(true);
     }
     InitCompartmentSink();
     InitLangBarItem();
 
-    // Only activate IME session when a valid, editable, non-disabled focus document exists.
-    // Games / remote desktop clients typically disable IME via ImmAssociateContext(NULL)
-    // (GUID_COMPARTMENT_KEYBOARD_DISABLED / EMPTYCONTEXT) or ImmSetOpenStatus(FALSE).
-    ITfDocumentMgr* docMgr = nullptr;
-    if (SUCCEEDED(m_threadMgr->GetFocus(&docMgr)) && docMgr) {
-        if (!IsDocumentDisabled(docMgr)) {
+    // Only activate IME session when a valid, editable, non-disabled, non-password focus document exists.
+    if (hasDoc) {
+        SyncDocCompartmentSinks(docMgr);
+        if (!focusDisabled && IsKeyboardOpen()) {
             OnSetFocus(docMgr, nullptr);
+        } else {
+            HandleContextDisabled(focusDisabled);
         }
         docMgr->Release();
     }
@@ -452,10 +610,14 @@ STDMETHODIMP ZimeTextService::Deactivate() {
     }
 
     UninitLangBarItem();
+    UninitDocCompartmentSinks();
     UninitCompartmentSink();
     UninitKeyEventSink();
     UninitThreadMgrSink();
     DestroySyncWindow();
+
+    m_lastQueriedContext = nullptr;
+    m_lastContextIsPassword = false;
 
     if (m_threadMgr) {
         m_threadMgr->Release();
@@ -530,21 +692,96 @@ void ZimeTextService::UninitCompartmentSink() {
     }
 }
 
+void ZimeTextService::UninitDocCompartmentSinks() {
+    if (m_sinkContext) {
+        ITfCompartmentMgr* compMgr = nullptr;
+        if (SUCCEEDED(m_sinkContext->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&compMgr))) && compMgr) {
+            UnadviseCompartmentSink(compMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, &m_ctxCompDisabledCookie);
+            UnadviseCompartmentSink(compMgr, GUID_COMPARTMENT_EMPTYCONTEXT, &m_ctxCompEmptyCookie);
+            compMgr->Release();
+        }
+        m_sinkContext->Release();
+        m_sinkContext = nullptr;
+    }
+    if (m_sinkDocMgr) {
+        ITfCompartmentMgr* compMgr = nullptr;
+        if (SUCCEEDED(m_sinkDocMgr->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&compMgr))) && compMgr) {
+            UnadviseCompartmentSink(compMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, &m_docCompDisabledCookie);
+            UnadviseCompartmentSink(compMgr, GUID_COMPARTMENT_EMPTYCONTEXT, &m_docCompEmptyCookie);
+            compMgr->Release();
+        }
+        m_sinkDocMgr->Release();
+        m_sinkDocMgr = nullptr;
+    }
+    m_lastQueriedContext = nullptr;
+    m_lastContextIsPassword = false;
+}
+
+void ZimeTextService::SyncDocCompartmentSinks(ITfDocumentMgr* docMgr) {
+    ITfContext* topCtx = nullptr;
+    if (docMgr) {
+        docMgr->GetTop(&topCtx);
+    }
+    if (docMgr == m_sinkDocMgr && topCtx == m_sinkContext) {
+        if (topCtx) topCtx->Release();
+        return;
+    }
+    UninitDocCompartmentSinks();
+    auto* sink = static_cast<ITfCompartmentEventSink*>(this);
+    if (docMgr) {
+        m_sinkDocMgr = docMgr;
+        m_sinkDocMgr->AddRef();
+        ITfCompartmentMgr* compMgr = nullptr;
+        if (SUCCEEDED(m_sinkDocMgr->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&compMgr))) && compMgr) {
+            AdviseCompartmentSink(compMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, sink, &m_docCompDisabledCookie);
+            AdviseCompartmentSink(compMgr, GUID_COMPARTMENT_EMPTYCONTEXT, sink, &m_docCompEmptyCookie);
+            compMgr->Release();
+        }
+    }
+    if (topCtx) {
+        m_sinkContext = topCtx; // transfer AddRef
+        ITfCompartmentMgr* compMgr = nullptr;
+        if (SUCCEEDED(m_sinkContext->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&compMgr))) && compMgr) {
+            AdviseCompartmentSink(compMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, sink, &m_ctxCompDisabledCookie);
+            AdviseCompartmentSink(compMgr, GUID_COMPARTMENT_EMPTYCONTEXT, sink, &m_ctxCompEmptyCookie);
+            compMgr->Release();
+        }
+    }
+}
+
+bool ZimeTextService::IsPasswordContext(ITfContext* pic) const {
+    if (IsFocusedHwndPassword()) {
+        return true;
+    }
+    if (!pic || m_clientId == TF_CLIENTID_NULL) {
+        return false;
+    }
+    auto result = std::make_shared<PasswordQueryResult>();
+    auto* self = const_cast<ZimeTextService*>(this);
+    auto* sess = new (std::nothrow) InputScopeQueryEditSession(self, pic, result);
+    if (!sess) {
+        return false;
+    }
+    HRESULT hrSess = S_OK;
+    HRESULT hr = pic->RequestEditSession(m_clientId, sess, TF_ES_SYNC | TF_ES_READ, &hrSess);
+    sess->Release();
+    if (SUCCEEDED(hr) && SUCCEEDED(hrSess) && result->queried.load(std::memory_order_acquire)) {
+        const bool isPwd = result->isPassword.load(std::memory_order_relaxed);
+        m_lastQueriedContext = pic;
+        m_lastContextIsPassword = isPwd;
+        return isPwd;
+    }
+    if (pic == m_lastQueriedContext) {
+        return m_lastContextIsPassword;
+    }
+    return false;
+}
+
 bool ZimeTextService::IsDocumentDisabled(ITfDocumentMgr* docMgr) const {
     if (!m_threadMgr || !docMgr) {
         return true;
     }
-    DWORD val = 0;
-    if (GetCompartmentDWORD(m_threadMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, &val) && val != 0) {
-        return true;
-    }
-    if (GetCompartmentDWORD(m_threadMgr, GUID_COMPARTMENT_EMPTYCONTEXT, &val) && val != 0) {
-        return true;
-    }
-    if (GetCompartmentDWORD(docMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, &val) && val != 0) {
-        return true;
-    }
-    if (GetCompartmentDWORD(docMgr, GUID_COMPARTMENT_EMPTYCONTEXT, &val) && val != 0) {
+    if (IsContextCompartmentDisabled(m_threadMgr) || IsContextCompartmentDisabled(docMgr)) {
         return true;
     }
     ITfContext* topCtx = nullptr;
@@ -552,20 +789,18 @@ bool ZimeTextService::IsDocumentDisabled(ITfDocumentMgr* docMgr) const {
         return true;
     }
     TF_STATUS status{};
-    bool readOnly = SUCCEEDED(topCtx->GetStatus(&status)) && ((status.dwDynamicFlags & TF_SD_READONLY) != 0);
+    bool disabled = IsContextCompartmentDisabled(topCtx)
+        || (SUCCEEDED(topCtx->GetStatus(&status)) && ((status.dwDynamicFlags & TF_SD_READONLY) != 0))
+        || IsPasswordContext(topCtx);
     topCtx->Release();
-    return readOnly;
+    return disabled;
 }
 
 bool ZimeTextService::IsKeyboardDisabled(ITfContext* pic) const {
     if (!m_threadMgr) {
         return true;
     }
-    DWORD val = 0;
-    if (GetCompartmentDWORD(m_threadMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, &val) && val != 0) {
-        return true;
-    }
-    if (GetCompartmentDWORD(m_threadMgr, GUID_COMPARTMENT_EMPTYCONTEXT, &val) && val != 0) {
+    if (IsContextCompartmentDisabled(m_threadMgr)) {
         return true;
     }
     if (!pic) {
@@ -577,8 +812,14 @@ bool ZimeTextService::IsKeyboardDisabled(ITfContext* pic) const {
         docMgr->Release();
         return disabled;
     }
+    if (IsContextCompartmentDisabled(pic)) {
+        return true;
+    }
     TF_STATUS status{};
     if (SUCCEEDED(pic->GetStatus(&status)) && ((status.dwDynamicFlags & TF_SD_READONLY) != 0)) {
+        return true;
+    }
+    if (IsPasswordContext(pic)) {
         return true;
     }
     ITfDocumentMgr* docMgr = nullptr;
@@ -587,8 +828,7 @@ bool ZimeTextService::IsKeyboardDisabled(ITfContext* pic) const {
             return true;
         }
     }
-    bool disabled = (GetCompartmentDWORD(docMgr, GUID_COMPARTMENT_KEYBOARD_DISABLED, &val) && val != 0)
-        || (GetCompartmentDWORD(docMgr, GUID_COMPARTMENT_EMPTYCONTEXT, &val) && val != 0);
+    bool disabled = IsContextCompartmentDisabled(docMgr);
     docMgr->Release();
     return disabled;
 }
@@ -646,6 +886,7 @@ bool ZimeTextService::NotifyFocusIn() {
     if (!IsForegroundInputThread()) {
         return false;
     }
+    SyncDisabledState(false);
     ServerReply rep = m_pipe.SendFocusIn(m_sessionId, m_syncHwnd);
     if (rep.ok) {
         m_hasServerFocus = true;
@@ -660,7 +901,7 @@ void ZimeTextService::EnsureServerFocus() {
     NotifyFocusIn();
 }
 
-void ZimeTextService::HandleContextDisabled() {
+void ZimeTextService::HandleContextDisabled(bool markLangBarDisabled) {
     m_modAloneVk = 0;
     m_comboEatenInTest = false;
     CancelBootBuffer();
@@ -680,6 +921,7 @@ void ZimeTextService::HandleContextDisabled() {
         m_hasServerFocus = false;
         m_pipe.SendFocusOut(m_sessionId);
     }
+    SyncDisabledState(markLangBarDisabled);
 }
 
 bool ZimeTextService::InitLangBarItem() {
@@ -953,8 +1195,10 @@ STDMETHODIMP ZimeTextService::OnPushContext(ITfContext*) { return S_OK; }
 STDMETHODIMP ZimeTextService::OnPopContext(ITfContext*) { return S_OK; }
 
 STDMETHODIMP ZimeTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* /*pdimPrevFocus*/) {
-    if (!pdimFocus || IsDocumentDisabled(pdimFocus) || !IsKeyboardOpen()) {
-        HandleContextDisabled();
+    SyncDocCompartmentSinks(pdimFocus);
+    const bool docDisabled = !pdimFocus || IsDocumentDisabled(pdimFocus);
+    if (docDisabled || !IsKeyboardOpen()) {
+        HandleContextDisabled(docDisabled);
         return S_OK;
     }
     if (m_activeContext) {
@@ -962,6 +1206,7 @@ STDMETHODIMP ZimeTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentM
         m_activeContext = nullptr;
     }
     pdimFocus->GetTop(&m_activeContext);
+    SyncDisabledState(false);
     // ITfThreadMgrEventSink::OnSetFocus is per-thread and fires even for background/hidden
     // processes (e.g. spawned conhost/powershell/helper processes). Only notify zime-server
     // when this process actually owns the foreground input focus so background activations
@@ -984,19 +1229,17 @@ STDMETHODIMP ZimeTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentM
 STDMETHODIMP ZimeTextService::OnSetFocus(BOOL fForeground) {
     if (fForeground) {
         ITfDocumentMgr* docMgr = nullptr;
-        bool valid = m_threadMgr
-            && SUCCEEDED(m_threadMgr->GetFocus(&docMgr))
-            && docMgr != nullptr
-            && !IsDocumentDisabled(docMgr)
-            && IsKeyboardOpen();
+        const bool hasDoc = m_threadMgr && SUCCEEDED(m_threadMgr->GetFocus(&docMgr)) && docMgr != nullptr;
+        SyncDocCompartmentSinks(hasDoc ? docMgr : nullptr);
+        const bool docDisabled = !hasDoc || IsDocumentDisabled(docMgr);
         if (docMgr) docMgr->Release();
-        if (!valid) {
-            HandleContextDisabled();
+        if (docDisabled || !IsKeyboardOpen()) {
+            HandleContextDisabled(docDisabled);
             return S_OK;
         }
         NotifyFocusIn();
     } else {
-        HandleContextDisabled();
+        HandleContextDisabled(false);
     }
     return S_OK;
 }
@@ -1032,14 +1275,12 @@ STDMETHODIMP ZimeTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPAR
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
 
-    if (IsKeyboardDisabled(pic) || !IsKeyboardOpen()) {
-        m_modAloneVk = 0;
-        m_comboEatenInTest = false;
-        if (m_bootBuffering) {
-            CancelBootBuffer();
-        }
+    const bool ctxDisabled = IsKeyboardDisabled(pic);
+    if (ctxDisabled || !IsKeyboardOpen()) {
+        HandleContextDisabled(ctxDisabled);
         return S_OK;
     }
+    SyncDisabledState(false);
 
     UINT vk = static_cast<UINT>(wParam);
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -1128,8 +1369,9 @@ STDMETHODIMP ZimeTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
 
-    if (IsKeyboardDisabled(pic) || !IsKeyboardOpen()) {
-        m_modAloneVk = 0;
+    const bool ctxDisabled = IsKeyboardDisabled(pic);
+    if (ctxDisabled || !IsKeyboardOpen()) {
+        HandleContextDisabled(ctxDisabled);
         return S_OK;
     }
 
@@ -1167,14 +1409,12 @@ STDMETHODIMP ZimeTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM
 STDMETHODIMP ZimeTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
-    if (!pic || IsKeyboardDisabled(pic) || !IsKeyboardOpen()) {
-        m_modAloneVk = 0;
-        m_comboEatenInTest = false;
-        if (m_bootBuffering) {
-            CancelBootBuffer();
-        }
+    const bool ctxDisabled = !pic || IsKeyboardDisabled(pic);
+    if (ctxDisabled || !IsKeyboardOpen()) {
+        HandleContextDisabled(ctxDisabled);
         return S_OK;
     }
+    SyncDisabledState(false);
 
     UINT vk = static_cast<UINT>(wParam);
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -1353,13 +1593,11 @@ STDMETHODIMP ZimeTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAt
 STDMETHODIMP ZimeTextService::OnChange(REFGUID /*rguid*/) {
     if (!m_threadMgr) return S_OK;
     ITfDocumentMgr* docMgr = nullptr;
-    bool valid = SUCCEEDED(m_threadMgr->GetFocus(&docMgr))
-        && docMgr != nullptr
-        && !IsDocumentDisabled(docMgr)
-        && IsKeyboardOpen();
-    if (!valid) {
+    const bool hasDoc = SUCCEEDED(m_threadMgr->GetFocus(&docMgr)) && docMgr != nullptr;
+    const bool docDisabled = !hasDoc || IsDocumentDisabled(docMgr);
+    if (docDisabled || !IsKeyboardOpen()) {
         if (docMgr) docMgr->Release();
-        HandleContextDisabled();
+        HandleContextDisabled(docDisabled);
         return S_OK;
     }
     OnSetFocus(docMgr, nullptr);
@@ -1370,6 +1608,12 @@ STDMETHODIMP ZimeTextService::OnChange(REFGUID /*rguid*/) {
 void ZimeTextService::SyncPassthroughState(bool passthrough) {
     if (m_langBarItem) {
         m_langBarItem->SetPassthrough(passthrough);
+    }
+}
+
+void ZimeTextService::SyncDisabledState(bool disabled) {
+    if (m_langBarItem) {
+        m_langBarItem->SetDisabled(disabled);
     }
 }
 

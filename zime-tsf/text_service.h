@@ -78,6 +78,8 @@ private:
     void UninitKeyEventSink();
     bool InitCompartmentSink();
     void UninitCompartmentSink();
+    void SyncDocCompartmentSinks(ITfDocumentMgr* docMgr);
+    void UninitDocCompartmentSinks();
     bool InitLangBarItem();
     void UninitLangBarItem();
     bool InitDisplayAttrAtom();
@@ -86,15 +88,17 @@ private:
 
     bool IsDocumentDisabled(ITfDocumentMgr* docMgr) const;
     bool IsKeyboardDisabled(ITfContext* pic) const;
+    bool IsPasswordContext(ITfContext* pic) const;
     bool IsKeyboardOpen() const;
     void SetKeyboardOpen(bool open);
     bool IsForegroundInputThread() const;
     bool NotifyFocusIn();
     void EnsureServerFocus();
-    void HandleContextDisabled();
+    void HandleContextDisabled(bool markLangBarDisabled);
 
     void ApplyServerReply(ITfContext* pic, const ServerReply& reply);
     void SyncPassthroughState(bool passthrough);
+    void SyncDisabledState(bool disabled);
     bool ShouldBufferBootKey(UINT vk, const std::wstring& ch, bool shift) const;
     void FlushBootBuffer(bool commitRawFallback);
     void CancelBootBuffer();
@@ -117,9 +121,17 @@ private:
     DWORD m_compDisabledCookie = TF_INVALID_COOKIE;
     DWORD m_compEmptyCookie = TF_INVALID_COOKIE;
     DWORD m_compOpenCloseCookie = TF_INVALID_COOKIE;
+    ITfDocumentMgr* m_sinkDocMgr = nullptr;
+    ITfContext* m_sinkContext = nullptr;
+    DWORD m_docCompDisabledCookie = TF_INVALID_COOKIE;
+    DWORD m_docCompEmptyCookie = TF_INVALID_COOKIE;
+    DWORD m_ctxCompDisabledCookie = TF_INVALID_COOKIE;
+    DWORD m_ctxCompEmptyCookie = TF_INVALID_COOKIE;
     ZimeLangBarItem* m_langBarItem = nullptr;
     ITfComposition* m_composition = nullptr;
     ITfContext* m_activeContext = nullptr;
+    mutable const ITfContext* m_lastQueriedContext = nullptr;
+    mutable bool m_lastContextIsPassword = false;
     TfGuidAtom m_displayAttrAtom = TF_INVALID_GUIDATOM;
     HWND m_syncHwnd = nullptr;
     uint64_t m_sessionId = 0;

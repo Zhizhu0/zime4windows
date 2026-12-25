@@ -1,11 +1,18 @@
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -16,25 +23,67 @@ use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    SW_RESTORE, SW_SHOWNORMAL,
+    CreateWindowExW, DestroyWindow, EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
+    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use zime_runtime::PlatformSettingsHooks;
 
 /// Thin Windows UI hook implementation supplied to `zime-runtime`'s cross-platform settings server.
 pub struct WindowsSettingsHooks {
     on_toggle_soft_kb: Arc<dyn Fn() + Send + Sync>,
+    settings_port: Arc<AtomicU16>,
 }
 
 impl WindowsSettingsHooks {
-    pub fn new(on_toggle_soft_kb: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { on_toggle_soft_kb }
+    pub fn new(on_toggle_soft_kb: Arc<dyn Fn() + Send + Sync>, settings_port: Arc<AtomicU16>) -> Self {
+        Self {
+            on_toggle_soft_kb,
+            settings_port,
+        }
     }
 }
 
 impl PlatformSettingsHooks for WindowsSettingsHooks {
     fn toggle_soft_keyboard(&self) {
         (self.on_toggle_soft_kb)();
+    }
+
+    fn open_skin_editor(&self) {
+        let port = self.settings_port.load(Ordering::Relaxed);
+        if port != 0 {
+            open_url_app_window(&format!("http://127.0.0.1:{}/skin-editor", port), 1360, 860);
+        }
+    }
+
+    fn render_skin_preview(
+        &self,
+        skin_json: &str,
+        skin_dir: Option<&std::path::Path>,
+        surface: &str,
+        dark: bool,
+    ) -> Result<Vec<u8>, String> {
+        let pkg: zime_runtime::skin::SkinPackage =
+            serde_json::from_str(skin_json).map_err(|e| format!("皮肤 JSON 解析失败: {}", e))?;
+        crate::skin_render::render_preview_png(&pkg, skin_dir, surface, dark)
+    }
+
+    fn import_skin_package(
+        &self,
+        zskin_path: &str,
+        skins_root: &std::path::Path,
+    ) -> Result<String, String> {
+        crate::skin_media::import_zskin_zip(std::path::Path::new(zskin_path), skins_root)
+    }
+
+    fn export_skin_package(
+        &self,
+        skin: &zime_runtime::skin::SkinPackage,
+        skin_dir: Option<&std::path::Path>,
+        out_path: &str,
+    ) -> Result<(), String> {
+        crate::skin_media::export_zskin_zip(skin, skin_dir, std::path::Path::new(out_path))
     }
 
     fn pick_file(
@@ -58,6 +107,10 @@ pub fn open_settings_window(port: u16) {
     }
 
     let url = format!("http://127.0.0.1:{}/", port);
+    open_url_app_window(&url, 1220, 820);
+}
+
+pub fn open_url_app_window(url: &str, width: u32, height: u32) {
     let edge_candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -66,18 +119,33 @@ pub fn open_settings_window(port: u16) {
     if let Some(edge) = edge_candidates.iter().find(|p| PathBuf::from(p).exists()) {
         let profile_dir = std::env::temp_dir().join("zime_settings_app_profile");
         let _ = std::fs::create_dir_all(&profile_dir);
-        let _ = Command::new(edge)
-            .arg(format!("--app={}", url))
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--window-size=1220,820")
+        let (app_key, title_needle) = classify_app_window(url);
+        let saved = load_window_placement(&profile_dir, app_key)
+            .map(resolve_placement_for_monitors);
+
+        let mut cmd = Command::new(edge);
+        cmd.arg(format!("--app={}", url))
+            .arg(format!("--user-data-dir={}", profile_dir.display()));
+        if let Some(p) = saved {
+            cmd.arg(format!("--window-position={},{}", p.left, p.top))
+                .arg(format!("--window-size={},{}", p.width, p.height));
+            if p.maximized {
+                cmd.arg("--start-maximized");
+            }
+        } else {
+            cmd.arg(format!("--window-size={},{}", width, height));
+        }
+        let _ = cmd
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .spawn();
+
+        spawn_window_placement_tracker(profile_dir, app_key, title_needle, saved);
         return;
     }
 
     let open_w: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
-    let url_w: Vec<u16> = OsStr::new(&url).encode_wide().chain(Some(0)).collect();
+    let url_w: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
     unsafe {
         let _ = ShellExecuteW(
             None,
@@ -123,6 +191,7 @@ fn pick_local_dialog(
                     "ngram" => ("N-gram 二进制模型 (*.bin)", "*.bin"),
                     "corpus" => ("文本语料 (*.txt)", "*.txt"),
                     "json" => ("JSON 配置文件 (*.json)", "*.json"),
+                    "zskin" => ("ZIME 皮肤包 (*.zskin)", "*.zskin"),
                     _ => ("所有文件 (*.*)", "*.*"),
                 };
                 let n1 = to_wide(name1);
@@ -168,7 +237,40 @@ fn pick_local_dialog(
                 }
             }
 
-            if dialog.Show(None).is_err() {
+            // Ensure the file picker opens in front of the Settings / Skin Editor window
+            // rather than behind it (especially important when invoked from an HTTP worker thread).
+            let mut cursor = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let owner = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                cursor.x,
+                cursor.y,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .filter(|h| !h.0.is_null());
+            let show_owner = if let Some(ow) = owner {
+                let _ = SetWindowPos(ow, Some(HWND_TOPMOST), cursor.x, cursor.y, 0, 0, SWP_NOSIZE);
+                let _ = SetForegroundWindow(ow);
+                Some(ow)
+            } else {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() { Some(fg) } else { None }
+            };
+
+            let show_res = dialog.Show(show_owner);
+            if let Some(ow) = owner {
+                let _ = DestroyWindow(ow);
+            }
+            if show_res.is_err() {
                 return Ok(None);
             }
             let item = dialog
@@ -215,4 +317,404 @@ fn focus_existing_settings_window() -> bool {
         }
     }
     false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedWindowPlacement {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    maximized: bool,
+}
+
+const PLACEMENT_FILE_NAME: &str = "zime_window_placement.json";
+const MIN_WIN_WIDTH: i32 = 480;
+const MIN_WIN_HEIGHT: i32 = 360;
+
+fn classify_app_window(url: &str) -> (&'static str, &'static str) {
+    if url.contains("/skin-editor") {
+        ("skin_editor", "ZIME 皮肤编辑器")
+    } else {
+        ("settings", "ZIME 输入法设置")
+    }
+}
+
+fn active_trackers() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn placement_store_mutex() -> &'static Mutex<()> {
+    static MTX: OnceLock<Mutex<()>> = OnceLock::new();
+    MTX.get_or_init(|| Mutex::new(()))
+}
+
+fn load_window_placement(profile_dir: &Path, app_key: &str) -> Option<SavedWindowPlacement> {
+    let _guard = placement_store_mutex().lock().ok()?;
+    let path = profile_dir.join(PLACEMENT_FILE_NAME);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let map: BTreeMap<String, SavedWindowPlacement> = serde_json::from_str(&raw).ok()?;
+    let p = *map.get(app_key)?;
+    if p.width < MIN_WIN_WIDTH || p.height < MIN_WIN_HEIGHT {
+        return None;
+    }
+    Some(p)
+}
+
+fn save_window_placement(profile_dir: &Path, app_key: &str, placement: SavedWindowPlacement) {
+    if placement.width < MIN_WIN_WIDTH || placement.height < MIN_WIN_HEIGHT {
+        return;
+    }
+    let Ok(_guard) = placement_store_mutex().lock() else {
+        return;
+    };
+    let path = profile_dir.join(PLACEMENT_FILE_NAME);
+    let mut map: BTreeMap<String, SavedWindowPlacement> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    map.insert(app_key.to_string(), placement);
+    let Ok(json) = serde_json::to_string_pretty(&map) else {
+        return;
+    };
+    let tmp = profile_dir.join(format!("{}.tmp", PLACEMENT_FILE_NAME));
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Clamp or recenter a saved virtual-screen placement inside `work` (`(left, top, right, bottom)`)
+/// so the window stays on its original monitor when still connected (including negative coordinates
+/// on left/top secondary monitors) and gracefully falls back to the nearest monitor when detached.
+fn clamp_placement_to_work_area(
+    saved: SavedWindowPlacement,
+    work: (i32, i32, i32, i32),
+) -> SavedWindowPlacement {
+    let (wl, wt, wr, wb) = work;
+    let work_w = (wr - wl).max(MIN_WIN_WIDTH);
+    let work_h = (wb - wt).max(MIN_WIN_HEIGHT);
+    let width = saved.width.clamp(MIN_WIN_WIDTH, work_w);
+    let height = saved.height.clamp(MIN_WIN_HEIGHT, work_h);
+
+    let sr = saved.left.saturating_add(saved.width);
+    let sb = saved.top.saturating_add(saved.height);
+    let overlap_x = (sr.min(wr) - saved.left.max(wl)).max(0);
+    let overlap_y = (sb.min(wb) - saved.top.max(wt)).max(0);
+
+    let (left, top) = if overlap_x >= 120 && overlap_y >= 60 {
+        let l = saved.left.clamp(wl, (wr - width).max(wl));
+        let t = saved.top.clamp(wt, (wb - height).max(wt));
+        (l, t)
+    } else {
+        // Original monitor disconnected or window completely off-screen: center on nearest work area.
+        let l = wl + (work_w - width) / 2;
+        let t = wt + (work_h - height) / 2;
+        (l, t)
+    };
+
+    SavedWindowPlacement {
+        left,
+        top,
+        width,
+        height,
+        maximized: saved.maximized,
+    }
+}
+
+fn resolve_placement_for_monitors(saved: SavedWindowPlacement) -> SavedWindowPlacement {
+    let rc = RECT {
+        left: saved.left,
+        top: saved.top,
+        right: saved.left.saturating_add(saved.width),
+        bottom: saved.top.saturating_add(saved.height),
+    };
+    unsafe {
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let w = mi.rcWork;
+            return clamp_placement_to_work_area(saved, (w.left, w.top, w.right, w.bottom));
+        }
+    }
+    saved
+}
+
+fn find_window_by_title(needle: &str) -> Option<HWND> {
+    struct Search<'a> {
+        needle: &'a str,
+        found: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            let state = &mut *(lparam.0 as *mut Search<'_>);
+            if title.contains(state.needle) {
+                state.found = hwnd;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = Search {
+        needle,
+        found: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut Search<'_> as isize));
+    }
+    if state.found.0.is_null() {
+        None
+    } else {
+        Some(state.found)
+    }
+}
+
+fn apply_placement_to_hwnd(hwnd: HWND, p: SavedWindowPlacement) {
+    unsafe {
+        let is_zoomed = IsZoomed(hwnd).as_bool();
+        if p.maximized {
+            let target_rc = RECT {
+                left: p.left,
+                top: p.top,
+                right: p.left.saturating_add(p.width),
+                bottom: p.top.saturating_add(p.height),
+            };
+            let target_mon = MonitorFromRect(&target_rc, MONITOR_DEFAULTTONEAREST);
+            let cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !is_zoomed || cur_mon != target_mon {
+                if is_zoomed {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    p.left,
+                    p.top,
+                    p.width,
+                    p.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            }
+            return;
+        }
+        if is_zoomed {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            p.left,
+            p.top,
+            p.width,
+            p.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn read_hwnd_placement(hwnd: HWND, fallback: Option<SavedWindowPlacement>) -> Option<SavedWindowPlacement> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let maximized = IsZoomed(hwnd).as_bool();
+        if maximized {
+            let mut base = fallback.unwrap_or(SavedWindowPlacement {
+                left: 100,
+                top: 80,
+                width: 1220,
+                height: 820,
+                maximized: true,
+            });
+            // Keep the restored window rect tied to the monitor where the user maximized it.
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let w = mi.rcWork;
+                let base_rc = RECT {
+                    left: base.left,
+                    top: base.top,
+                    right: base.left.saturating_add(base.width),
+                    bottom: base.top.saturating_add(base.height),
+                };
+                if MonitorFromRect(&base_rc, MONITOR_DEFAULTTONEAREST) != hmon {
+                    base = clamp_placement_to_work_area(
+                        SavedWindowPlacement { maximized: true, ..base },
+                        (w.left, w.top, w.right, w.bottom),
+                    );
+                }
+            }
+            base.maximized = true;
+            return Some(base);
+        }
+
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        let width = rc.right - rc.left;
+        let height = rc.bottom - rc.top;
+        if width < MIN_WIN_WIDTH || height < MIN_WIN_HEIGHT {
+            return None;
+        }
+        Some(SavedWindowPlacement {
+            left: rc.left,
+            top: rc.top,
+            width,
+            height,
+            maximized: false,
+        })
+    }
+}
+
+fn spawn_window_placement_tracker(
+    profile_dir: PathBuf,
+    app_key: &'static str,
+    title_needle: &'static str,
+    initial_restore: Option<SavedWindowPlacement>,
+) {
+    {
+        let Ok(mut set) = active_trackers().lock() else {
+            return;
+        };
+        if !set.insert(app_key.to_string()) {
+            return;
+        }
+    }
+
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut target = None;
+        while Instant::now() < deadline {
+            if let Some(hwnd) = find_window_by_title(title_needle) {
+                target = Some(hwnd);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let Some(hwnd) = target else {
+            if let Ok(mut set) = active_trackers().lock() {
+                set.remove(app_key);
+            }
+            return;
+        };
+
+        // Edge `--app` frequently ignores `--window-position`/`--window-size` on Windows when a
+        // background browser process exists or DPI differs across monitors. Enforce placement once
+        // directly via Win32 right after the HWND appears.
+        let mut last_normal = initial_restore;
+        if let Some(p) = initial_restore {
+            apply_placement_to_hwnd(hwnd, p);
+            std::thread::sleep(Duration::from_millis(320));
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                let needs_reapply = match read_hwnd_placement(hwnd, last_normal) {
+                    Some(cur) if !p.maximized => {
+                        (cur.left - p.left).abs() > 4
+                            || (cur.top - p.top).abs() > 4
+                            || (cur.width - p.width).abs() > 4
+                            || (cur.height - p.height).abs() > 4
+                    }
+                    Some(cur) => cur.maximized != p.maximized,
+                    None => false,
+                };
+                if needs_reapply {
+                    apply_placement_to_hwnd(hwnd, p);
+                }
+            }
+        }
+
+        let mut last_saved = initial_restore;
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+                break;
+            }
+            if let Some(cur) = read_hwnd_placement(hwnd, last_normal) {
+                if !cur.maximized {
+                    last_normal = Some(cur);
+                }
+                if last_saved != Some(cur) {
+                    save_window_placement(&profile_dir, app_key, cur);
+                    last_saved = Some(cur);
+                }
+            }
+        }
+
+        if let Some(cur) = last_saved {
+            save_window_placement(&profile_dir, app_key, cur);
+        }
+        if let Ok(mut set) = active_trackers().lock() {
+            set.remove(app_key);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        clamp_placement_to_work_area, load_window_placement, save_window_placement,
+        SavedWindowPlacement,
+    };
+
+    #[test]
+    fn test_window_placement_roundtrip_and_multi_monitor_clamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "zime_win_placement_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p = SavedWindowPlacement {
+            left: -1400,
+            top: 120,
+            width: 1100,
+            height: 760,
+            maximized: false,
+        };
+        save_window_placement(&dir, "settings", p);
+        assert_eq!(load_window_placement(&dir, "settings"), Some(p));
+        assert_eq!(load_window_placement(&dir, "skin_editor"), None);
+
+        // Still on left secondary monitor (`[-1920, 0, 0, 1040]`): preserve exact negative coords.
+        let kept = clamp_placement_to_work_area(p, (-1920, 0, 0, 1040));
+        assert_eq!(kept, p);
+
+        // Secondary monitor disconnected -> falls back centered onto primary (`[0, 0, 1536, 816]`).
+        let fallback = clamp_placement_to_work_area(p, (0, 0, 1536, 816));
+        assert_eq!(fallback.left, (1536 - 1100) / 2);
+        assert_eq!(fallback.top, (816 - 760) / 2);
+        assert_eq!(fallback.width, 1100);
+        assert_eq!(fallback.height, 760);
+
+        // Slightly overhanging right/bottom edge gets clamped inside work area.
+        let edge = SavedWindowPlacement {
+            left: 1200,
+            top: 600,
+            width: 900,
+            height: 700,
+            maximized: true,
+        };
+        let clamped = clamp_placement_to_work_area(edge, (0, 0, 1536, 816));
+        assert_eq!(clamped.left, 1536 - 900);
+        assert_eq!(clamped.top, 816 - 700);
+        assert!(clamped.maximized);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

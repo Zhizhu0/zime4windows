@@ -35,6 +35,7 @@ public:
 
     void DetachService();
     void SetPassthrough(bool passthrough);
+    void SetDisabled(bool disabled);
 
 private:
     std::atomic<LONG> m_ref{ 1 };
@@ -42,4 +43,5 @@ private:
     ITfLangBarItemSink* m_sink = nullptr;
     TF_LANGBARITEMINFO m_info{};
     bool m_passthrough = false;
+    bool m_disabled = false;
 };

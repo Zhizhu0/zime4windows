@@ -7,7 +7,10 @@ mod input_inject;
 mod pipe_server;
 mod protocol;
 mod session;
+mod skin_media;
+mod skin_render;
 mod soft_keyboard;
+mod status_bar;
 mod tray;
 mod win_settings;
 
@@ -52,6 +55,7 @@ use zime_runtime::{icon, logger, start_settings_http_server, ZimeRuntime};
 use crate::candidate_ui::CandidateWindow;
 use crate::session::{EngineManager, SharedEngine, UiEvent};
 use crate::soft_keyboard::SoftKeyboardWindow;
+use crate::status_bar::StatusBarWindow;
 use crate::tray::{MENU_ID_SETTINGS, MENU_ID_SOFT_KEYBOARD};
 use crate::win_settings::{open_settings_window, WindowsSettingsHooks};
 
@@ -145,6 +149,7 @@ struct AppUiState {
     shared_engine: SharedEngine,
     candidate_win: Box<CandidateWindow>,
     soft_kb_win: Box<SoftKeyboardWindow>,
+    status_bar_win: Box<StatusBarWindow>,
     settings_port: u16,
     event_queue: Arc<Mutex<VecDeque<UiEvent>>>,
 }
@@ -326,10 +331,15 @@ fn main() {
 
     // Start cross-platform Settings HTTP server hosted by zime-runtime with Windows native hooks
     let toggle_notifier = notifier.clone();
-    let win_hooks = Arc::new(WindowsSettingsHooks::new(Arc::new(move || {
-        toggle_notifier(UiEvent::ToggleSoftKeyboard);
-    })));
+    let shared_port = Arc::new(AtomicU16::new(0));
+    let win_hooks = Arc::new(WindowsSettingsHooks::new(
+        Arc::new(move || {
+            toggle_notifier(UiEvent::ToggleSoftKeyboard);
+        }),
+        shared_port.clone(),
+    ));
     let settings_port = start_settings_http_server(shared_runtime, win_hooks).unwrap_or(0);
+    shared_port.store(settings_port, Ordering::Relaxed);
 
     // Start incremental Windows UIA context capturer feeding zime-runtime's ContextManager
     let ctx_capturer = Arc::new(context_capture::ContextCapturer::start(shared_engine.clone()));
@@ -367,10 +377,26 @@ fn main() {
         }
     };
 
+    let status_bar_win = match retry_boot_init("StatusBarWindow::new", || {
+        StatusBarWindow::new(shared_engine.clone())
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            logger::log_line("BOOT-ERR", &format!("StatusBarWindow::new failed permanently: {}", e));
+            unsafe {
+                if !single_instance_mutex.is_invalid() {
+                    let _ = CloseHandle(single_instance_mutex);
+                }
+            }
+            return;
+        }
+    };
+
     let app_state = Box::new(AppUiState {
         shared_engine: shared_engine.clone(),
         candidate_win,
         soft_kb_win,
+        status_bar_win,
         settings_port,
         event_queue,
     });
@@ -649,7 +675,9 @@ unsafe extern "system" fn host_wnd_proc(
                 }
             }
             if need_sync_kb {
+                app.candidate_win.sync_skin();
                 app.soft_kb_win.sync_from_engine();
+                app.status_bar_win.sync_from_engine();
             }
             if need_refresh_cand {
                 if let Ok(mgr) = app.shared_engine.lock() {
@@ -658,7 +686,8 @@ unsafe extern "system" fn host_wnd_proc(
             }
             if let Some(state) = latest_cand {
                 app.candidate_win.update(state.clone());
-                app.soft_kb_win.update_state(state);
+                app.soft_kb_win.update_state(state.clone());
+                app.status_bar_win.update_state(state);
             }
             if need_open_settings && app.settings_port != 0 {
                 open_settings_window(app.settings_port);

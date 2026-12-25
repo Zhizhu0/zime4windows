@@ -189,6 +189,101 @@ impl EngineManager {
         rt.set_layout_by_name(name)
     }
 
+    /// Snapshot current skin package, settings, and live metrics for JSON-driven UI rendering.
+    pub fn skin_snapshot(
+        &self,
+    ) -> (
+        zime_runtime::skin::SkinPackage,
+        Option<PathBuf>,
+        zime_runtime::skin::SkinSettings,
+        zime_runtime::PunctuationMode,
+        zime_runtime::ScriptMode,
+        u64,
+        u32,
+    ) {
+        if let Ok(rt) = self.runtime.lock() {
+            let ss = rt.skin_settings();
+            let (pkg, dir, _) = rt.skin_manager().load_active_or_default(&ss.active_skin_id);
+            let inp = &rt.config().input;
+            let stats = rt.typing_stats_snapshot();
+            let today_chars = stats.current_device_chars;
+            let wpm = 0u32;
+            (pkg, dir, ss, inp.punctuation_mode, inp.script_mode, today_chars, wpm)
+        } else {
+            (
+                zime_runtime::skin::SkinManager::builtin_default_skin(),
+                None,
+                zime_runtime::skin::SkinSettings::default(),
+                zime_runtime::PunctuationMode::Chinese,
+                zime_runtime::ScriptMode::Simplified,
+                0,
+                0,
+            )
+        }
+    }
+
+    pub fn save_status_bar_pos(&mut self, x: i32, y: i32) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            let mut ss = rt.skin_settings();
+            ss.status_bar_pos = Some([x, y]);
+            let _ = rt.update_skin_settings(ss);
+        }
+    }
+
+    pub fn handle_skin_action(&mut self, action: &str) {
+        match action {
+            "toggle_input_mode" => {
+                if let Ok(mut rt) = self.runtime.lock() {
+                    let cur = rt.is_passthrough();
+                    rt.set_passthrough(!cur);
+                }
+                self.emit_ui(UiEvent::ConfigChanged);
+                self.emit_candidate_state();
+            }
+            "toggle_punctuation" => {
+                if let Ok(mut rt) = self.runtime.lock() {
+                    let next = if rt.config().input.punctuation_mode == zime_runtime::PunctuationMode::Chinese {
+                        zime_runtime::PunctuationMode::English
+                    } else {
+                        zime_runtime::PunctuationMode::Chinese
+                    };
+                    rt.set_punctuation_mode(next);
+                }
+                self.emit_ui(UiEvent::ConfigChanged);
+            }
+            "toggle_script" => {
+                if let Ok(mut rt) = self.runtime.lock() {
+                    let next = if rt.config().input.script_mode == zime_runtime::ScriptMode::Simplified {
+                        zime_runtime::ScriptMode::Traditional
+                    } else {
+                        zime_runtime::ScriptMode::Simplified
+                    };
+                    rt.set_script_mode(next);
+                }
+                self.emit_ui(UiEvent::ConfigChanged);
+            }
+            "toggle_soft_keyboard" => self.emit_ui(UiEvent::ToggleSoftKeyboard),
+            "open_settings" => self.emit_ui(UiEvent::OpenSettings),
+            "prev_page" => self.turn_page_external(-1),
+            "next_page" => self.turn_page_external(1),
+            "commit_ai" => self.commit_ai_suggestion_external(),
+            "kb_clear" => self.soft_clear(),
+            "kb_space" => self.soft_space(),
+            "kb_backspace" => self.soft_backspace(),
+            "kb_enter" => self.soft_enter(),
+            "kb_toggle_layout" => {
+                let next = {
+                    let cur = self.view_state().active_layout;
+                    if cur.to_lowercase().contains("mobile") { "qwerty" } else { "mobile" }
+                };
+                let _ = self.set_layout_by_name(next);
+                self.emit_ui(UiEvent::ConfigChanged);
+            }
+            "kb_close" => self.emit_ui(UiEvent::ToggleSoftKeyboard),
+            _ => {}
+        }
+    }
+
     pub fn turn_page_external(&mut self, delta: isize) {
         let preedit_sync = if let Ok(mut rt) = self.runtime.lock() {
             if rt.turn_page(delta) && rt.is_composing() {
