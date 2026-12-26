@@ -1334,12 +1334,12 @@ STDMETHODIMP ZimeTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPAR
     }
 
     EnsureServerFocus();
-    ServerReply rep = m_pipe.SendTestKey(m_sessionId, vk, ch, shift, ctrl, alt, true);
+    ServerReply rep = m_pipe.SendTestKey(m_sessionId, vk, ch, shift, ctrl, alt, true, isRepeat);
     if (rep.ok) {
         m_wantsCtrlAltCombos = rep.wantsCtrlAltCombos;
         if (m_bootBuffering) {
             FlushBootBuffer(false);
-            rep = m_pipe.SendTestKey(m_sessionId, vk, ch, shift, ctrl, alt, true);
+            rep = m_pipe.SendTestKey(m_sessionId, vk, ch, shift, ctrl, alt, true, isRepeat);
         }
         if (rep.ok) {
             m_wantsCtrlAltCombos = rep.wantsCtrlAltCombos;
@@ -1458,8 +1458,9 @@ STDMETHODIMP ZimeTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM l
         FlushBootBuffer(false);
     }
 
+    bool isRepeat = (static_cast<uint64_t>(lParam) & (1ULL << 30)) != 0;
     EnsureServerFocus();
-    ServerReply rep = m_pipe.SendKey(m_sessionId, vk, ch, shift, ctrl, alt, true, nullptr);
+    ServerReply rep = m_pipe.SendKey(m_sessionId, vk, ch, shift, ctrl, alt, true, nullptr, isRepeat);
     if (rep.ok) {
         SyncPassthroughState(rep.passthrough);
         if (!rep.eaten) {

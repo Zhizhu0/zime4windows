@@ -79,6 +79,33 @@ pub fn send_virtual_key(vk: u16) {
     }
 }
 
+/// Inject `Ctrl+V` paste chord into the currently focused window (used for committing clipboard images).
+pub fn send_ctrl_v() {
+    const VK_CONTROL_U16: u16 = 0x11;
+    const VK_V_U16: u16 = 0x56;
+    let key = |vk: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0x5A494D45,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_CONTROL_U16, KEYBD_EVENT_FLAGS(0)),
+        key(VK_V_U16, KEYBD_EVENT_FLAGS(0)),
+        key(VK_V_U16, KEYEVENTF_KEYUP),
+        key(VK_CONTROL_U16, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Notify a TSF client's hidden message window to pull pending commit/composition updates.
 pub fn notify_tsf_client(hwnd_raw: u64) -> bool {
     if hwnd_raw == 0 {

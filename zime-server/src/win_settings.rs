@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,16 +33,71 @@ use zime_runtime::PlatformSettingsHooks;
 /// Thin Windows UI hook implementation supplied to `zime-runtime`'s cross-platform settings server.
 pub struct WindowsSettingsHooks {
     on_toggle_soft_kb: Arc<dyn Fn() + Send + Sync>,
+    on_open_toolbox: Arc<dyn Fn(String) + Send + Sync>,
     settings_port: Arc<AtomicU16>,
+    data_dir_provider: Arc<dyn Fn() -> PathBuf + Send + Sync>,
 }
 
 impl WindowsSettingsHooks {
-    pub fn new(on_toggle_soft_kb: Arc<dyn Fn() + Send + Sync>, settings_port: Arc<AtomicU16>) -> Self {
+    pub fn new(
+        on_toggle_soft_kb: Arc<dyn Fn() + Send + Sync>,
+        on_open_toolbox: Arc<dyn Fn(String) + Send + Sync>,
+        settings_port: Arc<AtomicU16>,
+        data_dir_provider: Arc<dyn Fn() -> PathBuf + Send + Sync>,
+    ) -> Self {
         Self {
             on_toggle_soft_kb,
+            on_open_toolbox,
             settings_port,
+            data_dir_provider,
         }
     }
+}
+
+static LAST_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
+
+fn capture_target_foreground_hwnd() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(fg, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains("ZIME 小工具")
+                || title.contains("ZIME 输入法设置")
+                || title.contains("ZIME 皮肤编辑器")
+            {
+                return;
+            }
+        }
+        LAST_TARGET_HWND.store(fg.0 as usize, Ordering::Relaxed);
+    }
+}
+
+fn commit_to_last_target_window(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let raw = LAST_TARGET_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return Err("未记录到目标输入窗口".to_string());
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return Err("目标输入窗口已关闭".to_string());
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    crate::input_inject::send_unicode_text(text);
+    Ok(())
 }
 
 impl PlatformSettingsHooks for WindowsSettingsHooks {
@@ -54,8 +109,21 @@ impl PlatformSettingsHooks for WindowsSettingsHooks {
         let port = self.settings_port.load(Ordering::Relaxed);
         if port != 0 {
             let url = build_skin_editor_url(port, skin_id);
-            open_url_app_window(&url, 1360, 860);
+            let data_dir = (self.data_dir_provider)();
+            open_url_app_window(&url, 1360, 860, &data_dir);
         }
+    }
+
+    fn open_toolbox(&self, tab: &str) {
+        (self.on_open_toolbox)(tab.to_string());
+    }
+
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        crate::clipboard_watch::set_clipboard_text(text)
+    }
+
+    fn commit_text_to_target(&self, text: &str) -> Result<(), String> {
+        commit_to_last_target_window(text)
     }
 
     fn render_skin_preview(
@@ -101,47 +169,138 @@ impl PlatformSettingsHooks for WindowsSettingsHooks {
     }
 }
 
+/// Controlled storage locations for the Settings / Skin Editor standalone window.
+/// Everything lives strictly under the active user `data_dir` (`config/` & `cache/settings_ui/`),
+/// never under `%TEMP%` or other uncontrolled system directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SettingsUiPaths {
+    config_dir: PathBuf,
+    profile_dir: PathBuf,
+}
+
+impl SettingsUiPaths {
+    fn from_data_dir(data_dir: &Path) -> Self {
+        Self {
+            config_dir: data_dir.join("config"),
+            profile_dir: data_dir.join("cache").join("settings_ui"),
+        }
+    }
+}
+
+const EDGE_DISABLED_FEATURES: &str = "OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,msEdgeWallet,msShopping,msEdgeSidebarV2,msProvenanceData,msEdgeFRE";
+const LEGACY_TEMP_PROFILE_DIR: &str = "zime_settings_app_profile";
+
+/// Migrate saved window placement from the legacy `%TEMP%\zime_settings_app_profile` directory
+/// into `<data_dir>\config\`, then remove the uncontrolled legacy directory best-effort.
+fn migrate_legacy_temp_profile_from(legacy_dir: &Path, paths: &SettingsUiPaths) {
+    if !legacy_dir.exists() || legacy_dir == paths.profile_dir {
+        return;
+    }
+    let old_placement = legacy_dir.join(PLACEMENT_FILE_NAME);
+    let new_placement = paths.config_dir.join(PLACEMENT_FILE_NAME);
+    if old_placement.is_file() && !new_placement.exists() {
+        let _ = std::fs::create_dir_all(&paths.config_dir);
+        let _ = std::fs::copy(&old_placement, &new_placement);
+    }
+    let _ = std::fs::remove_dir_all(legacy_dir);
+}
+
+/// Build Edge `--app` launch arguments keeping the isolated profile strictly lean:
+/// disables component auto-downloads (ProvenanceData, Wallet, Shopping, CRX cache, etc.),
+/// background networking, telemetry, and persistent HTTP/media/shader disk caches.
+fn build_edge_app_args(
+    url: &str,
+    profile_dir: &Path,
+    width: u32,
+    height: u32,
+    saved: Option<SavedWindowPlacement>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--app={}", url),
+        format!("--user-data-dir={}", profile_dir.display()),
+    ];
+    if let Some(p) = saved {
+        args.push(format!("--window-position={},{}", p.left, p.top));
+        args.push(format!("--window-size={},{}", p.width, p.height));
+        if p.maximized {
+            args.push("--start-maximized".to_string());
+        }
+    } else {
+        args.push(format!("--window-size={},{}", width, height));
+    }
+    args.extend([
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-component-update".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-sync".to_string(),
+        "--disable-default-apps".to_string(),
+        "--disable-extensions".to_string(),
+        "--disable-component-extensions-with-background-pages".to_string(),
+        "--disable-domain-reliability".to_string(),
+        "--disable-breakpad".to_string(),
+        "--disable-crash-reporter".to_string(),
+        "--no-pings".to_string(),
+        "--metrics-recording-only".to_string(),
+        "--disable-gpu-shader-disk-cache".to_string(),
+        "--disk-cache-size=1".to_string(),
+        "--media-cache-size=1".to_string(),
+        "--aggressive-cache-discard".to_string(),
+        format!("--disable-features={}", EDGE_DISABLED_FEATURES),
+    ]);
+    args
+}
+
 /// Focus existing Settings window or open a clean standalone desktop app window via Edge `--app`.
-pub fn open_settings_window(port: u16) {
+pub fn open_settings_window(port: u16, data_dir: &Path) {
     if focus_existing_settings_window() {
         return;
     }
 
     let url = format!("http://127.0.0.1:{}/", port);
-    open_url_app_window(&url, 1220, 820);
+    open_url_app_window(&url, 1220, 820, data_dir);
 }
 
-pub fn open_url_app_window(url: &str, width: u32, height: u32) {
+/// Open the standalone Toolbox app window (`calc`, `clipboard`, `phrases`, or `symbols`)
+/// while capturing the caller's active foreground window so one-click commit sends text back cleanly.
+pub fn open_toolbox_window(port: u16, tab: &str, data_dir: &Path) {
+    capture_target_foreground_hwnd();
+    let safe_tab = match tab.trim().to_ascii_lowercase().as_str() {
+        "clipboard" | "phrases" | "symbols" => tab.trim().to_ascii_lowercase(),
+        _ => "calc".to_string(),
+    };
+    let url = format!("http://127.0.0.1:{}/toolbox?tab={}", port, safe_tab);
+    open_url_app_window(&url, 520, 680, data_dir);
+}
+
+pub fn open_url_app_window(url: &str, width: u32, height: u32, data_dir: &Path) {
     let edge_candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ];
 
     if let Some(edge) = edge_candidates.iter().find(|p| PathBuf::from(p).exists()) {
-        let profile_dir = std::env::temp_dir().join("zime_settings_app_profile");
-        let _ = std::fs::create_dir_all(&profile_dir);
+        let paths = SettingsUiPaths::from_data_dir(data_dir);
+        let legacy_dir = std::env::temp_dir().join(LEGACY_TEMP_PROFILE_DIR);
+        migrate_legacy_temp_profile_from(&legacy_dir, &paths);
+
+        let _ = std::fs::create_dir_all(&paths.config_dir);
+        let _ = std::fs::create_dir_all(&paths.profile_dir);
         let (app_key, title_needle) = classify_app_window(url);
-        let saved = load_window_placement(&profile_dir, app_key)
+        let saved = load_window_placement(&paths.config_dir, app_key)
             .map(resolve_placement_for_monitors);
 
         let mut cmd = Command::new(edge);
-        cmd.arg(format!("--app={}", url))
-            .arg(format!("--user-data-dir={}", profile_dir.display()));
-        if let Some(p) = saved {
-            cmd.arg(format!("--window-position={},{}", p.left, p.top))
-                .arg(format!("--window-size={},{}", p.width, p.height));
-            if p.maximized {
-                cmd.arg("--start-maximized");
-            }
-        } else {
-            cmd.arg(format!("--window-size={},{}", width, height));
-        }
-        let _ = cmd
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .spawn();
+        cmd.args(build_edge_app_args(
+            url,
+            &paths.profile_dir,
+            width,
+            height,
+            saved,
+        ));
+        let _ = cmd.spawn();
 
-        spawn_window_placement_tracker(profile_dir, app_key, title_needle, saved);
+        spawn_window_placement_tracker(paths.config_dir, app_key, title_needle, saved);
         return;
     }
 
@@ -347,6 +506,8 @@ fn build_skin_editor_url(port: u16, skin_id: Option<&str>) -> String {
 fn classify_app_window(url: &str) -> (&'static str, &'static str) {
     if url.contains("/skin-editor") {
         ("skin_editor", "ZIME 皮肤编辑器")
+    } else if url.contains("/toolbox") {
+        ("toolbox", "ZIME 小工具")
     } else {
         ("settings", "ZIME 输入法设置")
     }
@@ -362,9 +523,9 @@ fn placement_store_mutex() -> &'static Mutex<()> {
     MTX.get_or_init(|| Mutex::new(()))
 }
 
-fn load_window_placement(profile_dir: &Path, app_key: &str) -> Option<SavedWindowPlacement> {
+fn load_window_placement(config_dir: &Path, app_key: &str) -> Option<SavedWindowPlacement> {
     let _guard = placement_store_mutex().lock().ok()?;
-    let path = profile_dir.join(PLACEMENT_FILE_NAME);
+    let path = config_dir.join(PLACEMENT_FILE_NAME);
     let raw = std::fs::read_to_string(path).ok()?;
     let map: BTreeMap<String, SavedWindowPlacement> = serde_json::from_str(&raw).ok()?;
     let p = *map.get(app_key)?;
@@ -374,14 +535,15 @@ fn load_window_placement(profile_dir: &Path, app_key: &str) -> Option<SavedWindo
     Some(p)
 }
 
-fn save_window_placement(profile_dir: &Path, app_key: &str, placement: SavedWindowPlacement) {
+fn save_window_placement(config_dir: &Path, app_key: &str, placement: SavedWindowPlacement) {
     if placement.width < MIN_WIN_WIDTH || placement.height < MIN_WIN_HEIGHT {
         return;
     }
     let Ok(_guard) = placement_store_mutex().lock() else {
         return;
     };
-    let path = profile_dir.join(PLACEMENT_FILE_NAME);
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = config_dir.join(PLACEMENT_FILE_NAME);
     let mut map: BTreeMap<String, SavedWindowPlacement> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -390,7 +552,7 @@ fn save_window_placement(profile_dir: &Path, app_key: &str, placement: SavedWind
     let Ok(json) = serde_json::to_string_pretty(&map) else {
         return;
     };
-    let tmp = profile_dir.join(format!("{}.tmp", PLACEMENT_FILE_NAME));
+    let tmp = config_dir.join(format!("{}.tmp", PLACEMENT_FILE_NAME));
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
@@ -594,7 +756,7 @@ fn read_hwnd_placement(hwnd: HWND, fallback: Option<SavedWindowPlacement>) -> Op
 }
 
 fn spawn_window_placement_tracker(
-    profile_dir: PathBuf,
+    config_dir: PathBuf,
     app_key: &'static str,
     title_needle: &'static str,
     initial_restore: Option<SavedWindowPlacement>,
@@ -661,14 +823,14 @@ fn spawn_window_placement_tracker(
                     last_normal = Some(cur);
                 }
                 if last_saved != Some(cur) {
-                    save_window_placement(&profile_dir, app_key, cur);
+                    save_window_placement(&config_dir, app_key, cur);
                     last_saved = Some(cur);
                 }
             }
         }
 
         if let Some(cur) = last_saved {
-            save_window_placement(&profile_dir, app_key, cur);
+            save_window_placement(&config_dir, app_key, cur);
         }
         if let Ok(mut set) = active_trackers().lock() {
             set.remove(app_key);
@@ -740,5 +902,53 @@ mod tests {
         assert!(clamped.maximized);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_settings_ui_paths_edge_flags_and_legacy_migration() {
+        let root = std::env::temp_dir().join(format!(
+            "zime_settings_ui_paths_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("custom_data");
+        let legacy_dir = root.join("legacy_temp_profile");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let paths = super::SettingsUiPaths::from_data_dir(&data_dir);
+        assert_eq!(paths.config_dir, data_dir.join("config"));
+        assert_eq!(paths.profile_dir, data_dir.join("cache").join("settings_ui"));
+
+        let saved = SavedWindowPlacement {
+            left: 100,
+            top: 80,
+            width: 1200,
+            height: 800,
+            maximized: true,
+        };
+        save_window_placement(&legacy_dir, "settings", saved);
+        std::fs::write(legacy_dir.join("dummy_cache.bin"), b"123").unwrap();
+
+        super::migrate_legacy_temp_profile_from(&legacy_dir, &paths);
+        assert_eq!(load_window_placement(&paths.config_dir, "settings"), Some(saved));
+        assert!(!legacy_dir.exists());
+
+        let args = super::build_edge_app_args(
+            "http://127.0.0.1:8888/",
+            &paths.profile_dir,
+            1220,
+            820,
+            Some(saved),
+        );
+        assert!(args.contains(&format!("--user-data-dir={}", paths.profile_dir.display())));
+        assert!(args.contains(&"--disable-component-update".to_string()));
+        assert!(args.contains(&"--disable-background-networking".to_string()));
+        assert!(args.contains(&"--disable-gpu-shader-disk-cache".to_string()));
+        assert!(args.contains(&"--disk-cache-size=1".to_string()));
+        assert!(args.contains(&"--media-cache-size=1".to_string()));
+        assert!(args.contains(&"--start-maximized".to_string()));
+        assert!(args.iter().any(|a| a.starts_with("--disable-features=") && a.contains("msProvenanceData")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

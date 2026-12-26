@@ -36,6 +36,8 @@ pub enum ClientRequest {
         alt: bool,
         #[serde(default = "default_true")]
         down: bool,
+        #[serde(default)]
+        repeat: bool,
     },
     Key {
         session_id: u64,
@@ -50,6 +52,8 @@ pub enum ClientRequest {
         alt: bool,
         #[serde(default = "default_true")]
         down: bool,
+        #[serde(default)]
+        repeat: bool,
         #[serde(default)]
         caret: Option<[i32; 4]>,
     },

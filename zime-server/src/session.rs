@@ -27,6 +27,7 @@ pub enum UiEvent {
     CandidateChanged(CandidateViewState),
     RefreshCandidate,
     OpenSettings,
+    OpenToolbox(String),
     ToggleSoftKeyboard,
     ShowContextMenu,
     ConfigChanged,
@@ -89,6 +90,7 @@ impl EngineManager {
             rt.set_event_notifier(Arc::new(move |ev: RuntimeEvent| match ev {
                 RuntimeEvent::CandidateChanged => cb(UiEvent::RefreshCandidate),
                 RuntimeEvent::OpenSettings => cb(UiEvent::OpenSettings),
+                RuntimeEvent::OpenToolbox(tab) => cb(UiEvent::OpenToolbox(tab.as_str().to_string())),
                 RuntimeEvent::ToggleSoftKeyboard => cb(UiEvent::ToggleSoftKeyboard),
                 RuntimeEvent::ShowContextMenu(_, _) => cb(UiEvent::ShowContextMenu),
                 RuntimeEvent::ConfigChanged | RuntimeEvent::ModeChanged => {
@@ -206,8 +208,8 @@ impl EngineManager {
             let (pkg, dir, _) = rt.skin_manager().load_active_or_default(&ss.active_skin_id);
             let inp = &rt.config().input;
             let stats = rt.typing_stats_snapshot();
-            let today_chars = stats.current_device_chars;
-            let wpm = 0u32;
+            let today_chars = stats.today_chars_all_devices;
+            let wpm = stats.live_cpm;
             (pkg, dir, ss, inp.punctuation_mode, inp.script_mode, today_chars, wpm)
         } else {
             (
@@ -410,12 +412,23 @@ impl EngineManager {
     /// Fallback low-level Windows keyboard hook (`WH_KEYBOARD_LL`) lone modifier tap handler
     /// (supports Shift, Ctrl, Alt — any modifier configured in shortcuts!).
     pub fn handle_ll_modifier_tap(&mut self, vk: u32) {
-        if self.active_session_id == 0 {
-            return;
-        }
         let Some(mk) = KeyCode::from_win32_vk(vk, None).as_modifier_key() else {
             return;
         };
+        if self.active_session_id == 0 {
+            // Still allow lone-modifier `open_toolbox` shortcut to pop up anywhere on desktop.
+            let is_tb_mod = self
+                .runtime
+                .lock()
+                .ok()
+                .and_then(|rt| rt.open_toolbox_shortcut_spec())
+                .map(|spec| spec.matches_lone_modifier(mk))
+                .unwrap_or(false);
+            if is_tb_mod {
+                self.toggle_toolbox_menu_external();
+            }
+            return;
+        }
         let (was_composing, outcome_opt) = if let Ok(mut rt) = self.runtime.lock() {
             let composing = rt.is_composing();
             let out = rt.handle_external_modifier_tap(mk);
@@ -437,6 +450,20 @@ impl EngineManager {
             }
             self.deliver_external_outcome(outcome);
         }
+    }
+
+    pub fn toggle_toolbox_menu_external(&mut self) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.handle_external_open_toolbox_shortcut();
+        }
+        self.emit_candidate_state();
+    }
+
+    pub fn open_toolbox_shortcut_spec(&self) -> Option<zime_runtime::ShortcutSpec> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|rt| rt.open_toolbox_shortcut_spec())
     }
 
     fn deliver_external_outcome(&mut self, outcome: KeyOutcome) {
@@ -706,6 +733,7 @@ impl EngineManager {
                 ctrl,
                 alt,
                 down,
+                repeat,
             } => {
                 if self.active_session_id == 0 {
                     self.active_session_id = session_id;
@@ -714,7 +742,7 @@ impl EngineManager {
                 let key = KeyCode::from_win32_vk(vk, ch_first);
                 let mods = Modifiers { shift, ctrl, alt };
                 let (out, composing) = if let Ok(mut rt) = self.runtime.lock() {
-                    let o = rt.test_key(key, &ch, mods, down);
+                    let o = rt.test_key_with_repeat(key, &ch, mods, down, repeat);
                     (o, rt.is_composing())
                 } else {
                     return ServerResponse::passthrough_unhandled(false);
@@ -739,6 +767,7 @@ impl EngineManager {
                 ctrl,
                 alt,
                 down,
+                repeat,
                 caret,
             } => {
                 if !down {
@@ -773,7 +802,7 @@ impl EngineManager {
                     if let Some(c) = caret {
                         rt.update_caret(c);
                     }
-                    let o = rt.process_key(key, &ch, mods);
+                    let o = rt.process_key_with_repeat(key, &ch, mods, repeat);
                     (o, rt.is_composing())
                 } else {
                     return ServerResponse::passthrough_unhandled(false);
@@ -1043,6 +1072,7 @@ mod tests {
             ctrl: false,
             alt: false,
             down: true,
+            repeat: false,
             caret: None,
         });
         assert!(r1.composing, "expected composing for 'n', got {r1:?}");
@@ -1069,6 +1099,7 @@ mod tests {
             ctrl: false,
             alt: false,
             down: true,
+            repeat: false,
             caret: None,
         });
         assert!(r2.composing);
@@ -1083,6 +1114,164 @@ mod tests {
         });
         assert_eq!(mgr.active_session_id, 3003_001);
         assert_eq!(mgr.active_tsf_hwnd, 0x3333);
+        assert!(!shared_rt.lock().unwrap().is_composing());
+    }
+
+    #[test]
+    fn test_open_toolbox_lone_v_two_phase_and_repeat() {
+        use zime_runtime::{AssetLoader, RuntimeConfig, UserProfileManager};
+
+        let (mut mgr, shared_rt, _app_root, _packs_root, _cfg_path) =
+            EngineManager::new_boot_shell().expect("boot shell should initialize");
+        let mut cfg = RuntimeConfig::default();
+        cfg.engine.shuangpin_scheme = "xiaohe".to_string();
+        cfg.engine.channels.shuangpin.enabled = false;
+        cfg.engine.channels.quanpin.enabled = true;
+        cfg.input.shortcuts.open_toolbox = "v".to_string();
+        let mut assets = AssetLoader::build_empty(cfg.engine.clone());
+        let lex = zime_core::Lexicon::load_from_str("你\tni\t80000\n", "");
+        assets.engine = Arc::new(ZimeEngine::new(
+            cfg.engine.clone(),
+            lex,
+            zime_core::TrigramLM::new(),
+            None,
+        ));
+        let user_store = UserProfileManager::load(
+            None,
+            cfg.engine.user_model.half_life_hours,
+            assets.engine.lexicon(),
+        );
+        mgr.finish_background_load(PreloadedRuntime {
+            config: cfg,
+            assets,
+            user_store,
+        });
+        mgr.handle_request(ClientRequest::FocusIn {
+            session_id: 42,
+            hwnd: 0x4242,
+            pid: 42,
+        });
+
+        // 1. Fresh tap `v` in Quanpin opens toolbox menu and paired `Key` does not enter pinyin
+        let t1 = mgr.handle_request(ClientRequest::TestKey {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: false,
+        });
+        assert!(t1.eaten);
+        assert!(t1.composing);
+        let k1 = mgr.handle_request(ClientRequest::Key {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: false,
+            caret: None,
+        });
+        assert!(k1.eaten);
+        assert!(shared_rt.lock().unwrap().is_toolbox_menu_active());
+
+        // 2. Auto-repeat `v` keeps menu open without falling into pinyin
+        let t2 = mgr.handle_request(ClientRequest::TestKey {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: true,
+        });
+        assert!(t2.eaten);
+        let k2 = mgr.handle_request(ClientRequest::Key {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: true,
+            caret: None,
+        });
+        assert!(k2.eaten);
+        assert!(shared_rt.lock().unwrap().is_toolbox_menu_active());
+
+        // 3. Second fresh tap `v` closes menu cleanly without entering pinyin
+        let t3 = mgr.handle_request(ClientRequest::TestKey {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: false,
+        });
+        assert!(t3.eaten);
+        let k3 = mgr.handle_request(ClientRequest::Key {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: false,
+            caret: None,
+        });
+        assert!(k3.eaten);
+        assert!(!shared_rt.lock().unwrap().is_toolbox_menu_active());
+        assert!(!shared_rt.lock().unwrap().is_composing());
+
+        // 4. Direct `Key` without `TestKey` (Chromium/Edge/Electron/Win11 Notepad)
+        let dk1 = mgr.handle_request(ClientRequest::Key {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: false,
+            caret: None,
+        });
+        assert!(dk1.eaten);
+        assert!(shared_rt.lock().unwrap().is_toolbox_menu_active());
+        let dk_rep = mgr.handle_request(ClientRequest::Key {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: true,
+            caret: None,
+        });
+        assert!(dk_rep.eaten);
+        assert!(shared_rt.lock().unwrap().is_toolbox_menu_active());
+        let dk_close = mgr.handle_request(ClientRequest::Key {
+            session_id: 42,
+            vk: b'V' as u32,
+            ch: "v".to_string(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            down: true,
+            repeat: false,
+            caret: None,
+        });
+        assert!(dk_close.eaten);
+        assert!(!shared_rt.lock().unwrap().is_toolbox_menu_active());
         assert!(!shared_rt.lock().unwrap().is_composing());
     }
 }

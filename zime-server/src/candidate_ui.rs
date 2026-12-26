@@ -13,11 +13,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, KillTimer, LoadCursorW, RegisterClassExW,
-    SetTimer, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW,
-    MA_NOACTIVATE, SW_HIDE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use zime_runtime::skin::{SkinManager, SkinPackage, SkinSettings};
 use zime_runtime::{PunctuationMode, ScriptMode};
@@ -218,10 +218,18 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
     update_anim_timer(hwnd, &mut g, need_anim);
 
     let dark = resolve_is_dark(&g.skin_settings.theme_mode);
-    let caret_pt = POINT {
+    let mut caret_pt = POINT {
         x: g.state.caret[0],
         y: g.state.caret[1],
     };
+    let mut effective_caret = g.state.caret;
+    if effective_caret[0] == 0 && effective_caret[1] == 0 {
+        let mut cur = POINT::default();
+        if unsafe { GetCursorPos(&mut cur).is_ok() } {
+            caret_pt = cur;
+            effective_caret = [cur.x, cur.y, 0, 18];
+        }
+    }
 
     let (work_rect, dpi_scale) = unsafe {
         let hmon = MonitorFromPoint(caret_pt, MONITOR_DEFAULTTONEAREST);
@@ -260,8 +268,12 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
             ..
         } = &mut *g;
 
+        let orig_caret = state.caret;
+        let _ = orig_caret;
+        let mut state_adj = state.clone();
+        state_adj.caret = effective_caret;
         let rs = RenderState {
-            view: state,
+            view: &state_adj,
             is_dark: dark,
             time_ms,
             skin_dir: skin_dir.as_deref(),

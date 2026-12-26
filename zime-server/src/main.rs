@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod candidate_ui;
+mod clipboard_watch;
 mod context_capture;
 mod d2d_render;
 mod input_inject;
@@ -11,6 +12,7 @@ mod skin_media;
 mod skin_render;
 mod soft_keyboard;
 mod status_bar;
+mod toolbox_ui;
 mod tray;
 mod win_settings;
 
@@ -56,16 +58,28 @@ use crate::candidate_ui::CandidateWindow;
 use crate::session::{EngineManager, SharedEngine, UiEvent};
 use crate::soft_keyboard::SoftKeyboardWindow;
 use crate::status_bar::StatusBarWindow;
+use crate::toolbox_ui::ToolboxWindow;
 use crate::tray::{MENU_ID_SETTINGS, MENU_ID_SOFT_KEYBOARD};
 use crate::win_settings::{open_settings_window, WindowsSettingsHooks};
 
 const WM_UI_EVENT: u32 = 0x8000 + 0x201;
 const WM_EXTERNAL_CMD: u32 = 0x8000 + 0x202;
 const WM_MOD_TAP: u32 = 0x8000 + 0x203;
+const WM_OPEN_TOOLBOX_MENU: u32 = 0x8000 + 0x204;
 
 static LL_HOST_HWND: AtomicUsize = AtomicUsize::new(0);
 static LL_ARMED_MOD_VK: AtomicU16 = AtomicU16::new(0);
 static LL_MOD_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+static LL_TOOLBOX_SPEC: std::sync::OnceLock<Mutex<Option<zime_runtime::ShortcutSpec>>> =
+    std::sync::OnceLock::new();
+static LL_TOOLBOX_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+fn sync_ll_toolbox_spec(spec: Option<zime_runtime::ShortcutSpec>) {
+    let lock = LL_TOOLBOX_SPEC.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = spec;
+    }
+}
 
 #[inline]
 fn modifier_family(vk: u16) -> Option<u8> {
@@ -139,6 +153,40 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
             } else if is_down {
                 LL_ARMED_MOD_VK.store(0, Ordering::Relaxed);
+                // Always catch the configured `open_toolbox` combo shortcut at the OS hook level
+                // so it pops up instantaneously even if TSF hasn't synced `wants_ctrl_alt_combos`
+                // or focus is outside a TSF edit control.
+                if let Some(lock) = LL_TOOLBOX_SPEC.get() {
+                    if let Ok(guard) = lock.try_lock() {
+                        if let Some(spec) = guard.as_ref() {
+                            if spec.uses_ctrl_or_alt_combo() {
+                                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                                let kc = zime_runtime::KeyCode::from_win32_vk(vk as u32, None);
+                                let mods = zime_runtime::Modifiers { shift, ctrl, alt };
+                                if spec.matches_combo(kc, mods) {
+                                    let last = LL_TOOLBOX_LAST_MS.load(Ordering::Relaxed);
+                                    let now_ms = kb.time as u64;
+                                    if now_ms.wrapping_sub(last) > 220 {
+                                        LL_TOOLBOX_LAST_MS.store(now_ms, Ordering::Relaxed);
+                                        let h_raw = LL_HOST_HWND.load(Ordering::Relaxed);
+                                        if h_raw != 0 {
+                                            let h = HWND(h_raw as *mut core::ffi::c_void);
+                                            let _ = PostMessageW(
+                                                Some(h),
+                                                WM_OPEN_TOOLBOX_MENU,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                            return LRESULT(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -150,7 +198,9 @@ struct AppUiState {
     candidate_win: Box<CandidateWindow>,
     soft_kb_win: Box<SoftKeyboardWindow>,
     status_bar_win: Box<StatusBarWindow>,
+    toolbox_win: Box<ToolboxWindow>,
     settings_port: u16,
+    data_dir_provider: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     event_queue: Arc<Mutex<VecDeque<UiEvent>>>,
 }
 
@@ -309,9 +359,10 @@ fn main() {
     // Background asset preload via zime-runtime
     {
         let bg_engine = shared_engine.clone();
+        let bg_app_root = app_root.clone();
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
-            match ZimeRuntime::preload_blocking(&app_root, &packs_root, &config_path) {
+            match ZimeRuntime::preload_blocking(&bg_app_root, &packs_root, &config_path) {
                 Ok(preloaded) => {
                     let elapsed = t0.elapsed().as_millis();
                     logger::log_line("BOOT", &format!("Background runtime loaded in {} ms", elapsed));
@@ -331,15 +382,35 @@ fn main() {
 
     // Start cross-platform Settings HTTP server hosted by zime-runtime with Windows native hooks
     let toggle_notifier = notifier.clone();
+    let toolbox_notifier = notifier.clone();
     let shared_port = Arc::new(AtomicU16::new(0));
+    let data_dir_provider: Arc<dyn Fn() -> PathBuf + Send + Sync> = {
+        let rt_ref = shared_runtime.clone();
+        let fallback_root = app_root.clone();
+        Arc::new(move || {
+            rt_ref
+                .lock()
+                .map(|r| r.app_root().to_path_buf())
+                .unwrap_or_else(|_| fallback_root.clone())
+        })
+    };
     let win_hooks = Arc::new(WindowsSettingsHooks::new(
         Arc::new(move || {
             toggle_notifier(UiEvent::ToggleSoftKeyboard);
         }),
+        Arc::new(move |tab| {
+            toolbox_notifier(UiEvent::OpenToolbox(tab));
+        }),
         shared_port.clone(),
+        data_dir_provider.clone(),
     ));
-    let settings_port = start_settings_http_server(shared_runtime, win_hooks).unwrap_or(0);
+    let toolbox_runtime = shared_runtime.clone();
+    let settings_port = start_settings_http_server(shared_runtime.clone(), win_hooks).unwrap_or(0);
     shared_port.store(settings_port, Ordering::Relaxed);
+    clipboard_watch::start_clipboard_listener(shared_runtime.clone());
+    if let Ok(rt) = shared_runtime.lock() {
+        sync_ll_toolbox_spec(rt.open_toolbox_shortcut_spec());
+    }
 
     // Start incremental Windows UIA context capturer feeding zime-runtime's ContextManager
     let ctx_capturer = Arc::new(context_capture::ContextCapturer::start(shared_engine.clone()));
@@ -392,12 +463,29 @@ fn main() {
         }
     };
 
+    let toolbox_win = match retry_boot_init("ToolboxWindow::new", || {
+        ToolboxWindow::new(toolbox_runtime.clone())
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            logger::log_line("BOOT-ERR", &format!("ToolboxWindow::new failed permanently: {}", e));
+            unsafe {
+                if !single_instance_mutex.is_invalid() {
+                    let _ = CloseHandle(single_instance_mutex);
+                }
+            }
+            return;
+        }
+    };
+
     let app_state = Box::new(AppUiState {
         shared_engine: shared_engine.clone(),
         candidate_win,
         soft_kb_win,
         status_bar_win,
+        toolbox_win,
         settings_port,
+        data_dir_provider: data_dir_provider.clone(),
         event_queue,
     });
     let state_ptr = Box::into_raw(app_state);
@@ -425,7 +513,7 @@ fn main() {
     });
 
     if open_settings_on_start && settings_port != 0 {
-        open_settings_window(settings_port);
+        open_settings_window(settings_port, &(data_dir_provider)());
     }
     if open_softkb_on_start {
         unsafe {
@@ -527,11 +615,18 @@ fn register_user_tsf_tip() -> bool {
 }
 
 fn write_fallback_boot_log(tag: &str, msg: &str) {
-    let log_path = std::env::var("LOCALAPPDATA")
+    let data_dir = std::env::var("ZIME_DATA_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(|la| PathBuf::from(la).join("ZIME").join("logs").join("zime.log"))
-        .unwrap_or_else(|| std::env::temp_dir().join("zime-boot-error.log"));
+        .or_else(|| {
+            std::env::var("ZIME_APP_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from)
+        .or_else(zime_runtime::packs::read_registry_data_dir)
+        .unwrap_or_else(zime_runtime::packs::default_user_data_dir);
+    let log_path = data_dir.join("logs").join("zime.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -619,7 +714,7 @@ unsafe extern "system" fn host_wnd_proc(
             match cmd {
                 MENU_ID_SETTINGS => {
                     if app.settings_port != 0 {
-                        open_settings_window(app.settings_port);
+                        open_settings_window(app.settings_port, &(app.data_dir_provider)());
                     }
                 }
                 MENU_ID_SOFT_KEYBOARD => {
@@ -637,6 +732,13 @@ unsafe extern "system" fn host_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_OPEN_TOOLBOX_MENU if !ptr.is_null() => {
+            let app = &*ptr;
+            if let Ok(mut mgr) = app.shared_engine.lock() {
+                mgr.toggle_toolbox_menu_external();
+            }
+            return LRESULT(0);
+        }
         WM_UI_EVENT if !ptr.is_null() => {
             let app = &*ptr;
             let events: Vec<UiEvent> = if let Ok(mut q) = app.event_queue.lock() {
@@ -647,6 +749,7 @@ unsafe extern "system" fn host_wnd_proc(
             let mut latest_cand: Option<protocol::CandidateViewState> = None;
             let mut need_refresh_cand = false;
             let mut need_open_settings = false;
+            let mut open_toolbox_tab: Option<String> = None;
             let mut need_toggle_kb = false;
             let mut need_show_menu = false;
             let mut need_sync_kb = false;
@@ -663,6 +766,9 @@ unsafe extern "system" fn host_wnd_proc(
                     UiEvent::OpenSettings => {
                         need_open_settings = true;
                     }
+                    UiEvent::OpenToolbox(tab) => {
+                        open_toolbox_tab = Some(tab);
+                    }
                     UiEvent::ToggleSoftKeyboard => {
                         need_toggle_kb = true;
                     }
@@ -678,6 +784,9 @@ unsafe extern "system" fn host_wnd_proc(
                 app.candidate_win.sync_skin();
                 app.soft_kb_win.sync_from_engine();
                 app.status_bar_win.sync_from_engine();
+                if let Ok(mgr) = app.shared_engine.lock() {
+                    sync_ll_toolbox_spec(mgr.open_toolbox_shortcut_spec());
+                }
             }
             if need_refresh_cand {
                 if let Ok(mgr) = app.shared_engine.lock() {
@@ -690,7 +799,17 @@ unsafe extern "system" fn host_wnd_proc(
                 app.status_bar_win.update_state(state);
             }
             if need_open_settings && app.settings_port != 0 {
-                open_settings_window(app.settings_port);
+                open_settings_window(app.settings_port, &(app.data_dir_provider)());
+            }
+            if let Some(tab) = open_toolbox_tab {
+                let caret = app
+                    .shared_engine
+                    .lock()
+                    .ok()
+                    .map(|mgr| mgr.view_state().caret)
+                    .unwrap_or([0; 4]);
+                let parsed_tab = zime_runtime::ToolboxTab::from_str_lossy(&tab);
+                app.toolbox_win.open(parsed_tab, caret);
             }
             if need_toggle_kb {
                 app.soft_kb_win.toggle();

@@ -368,7 +368,7 @@ ServerReply ZimePipeClient::SendFocusOut(uint64_t sessionId) {
 }
 
 ServerReply ZimePipeClient::SendTestKey(uint64_t sessionId, UINT vk, const std::wstring& ch,
-                                        bool shift, bool ctrl, bool alt, bool down) {
+                                        bool shift, bool ctrl, bool alt, bool down, bool repeat) {
     std::ostringstream oss;
     oss << "{\"cmd\":\"test_key\",\"session_id\":" << sessionId
         << ",\"vk\":" << vk
@@ -376,12 +376,13 @@ ServerReply ZimePipeClient::SendTestKey(uint64_t sessionId, UINT vk, const std::
         << ",\"shift\":" << (shift ? "true" : "false")
         << ",\"ctrl\":" << (ctrl ? "true" : "false")
         << ",\"alt\":" << (alt ? "true" : "false")
-        << ",\"down\":" << (down ? "true" : "false") << "}";
+        << ",\"down\":" << (down ? "true" : "false")
+        << ",\"repeat\":" << (repeat ? "true" : "false") << "}";
     return Transact(oss.str(), true);
 }
 
 ServerReply ZimePipeClient::SendKey(uint64_t sessionId, UINT vk, const std::wstring& ch,
-                                    bool shift, bool ctrl, bool alt, bool down, const RECT* caret) {
+                                    bool shift, bool ctrl, bool alt, bool down, const RECT* caret, bool repeat) {
     std::ostringstream oss;
     oss << "{\"cmd\":\"key\",\"session_id\":" << sessionId
         << ",\"vk\":" << vk
@@ -389,7 +390,8 @@ ServerReply ZimePipeClient::SendKey(uint64_t sessionId, UINT vk, const std::wstr
         << ",\"shift\":" << (shift ? "true" : "false")
         << ",\"ctrl\":" << (ctrl ? "true" : "false")
         << ",\"alt\":" << (alt ? "true" : "false")
-        << ",\"down\":" << (down ? "true" : "false");
+        << ",\"down\":" << (down ? "true" : "false")
+        << ",\"repeat\":" << (repeat ? "true" : "false");
     if (caret) {
         int w = caret->right - caret->left;
         int h = caret->bottom - caret->top;
