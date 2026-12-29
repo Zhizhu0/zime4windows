@@ -40,6 +40,11 @@ impl HitRegion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitKind {
     Candidate(usize),
+    ExpandedCandidate {
+        page: usize,
+        slot: usize,
+        flat_idx: usize,
+    },
     AiSuggestion,
     PrevPage,
     NextPage,
@@ -332,31 +337,80 @@ fn measure_node(
             let show_idx = node.props.show_index.unwrap_or(true);
             let idx_w = if show_idx { node.props.index_width.unwrap_or(22.0) } else { 0.0 };
             let item_h = node.layout.height.unwrap_or(34.0);
-            let mut total_w = 0.0f32;
-            let mut total_h = 0.0f32;
-            for (i, c) in rs.view.candidates.iter().enumerate() {
-                let (tw, _) = measure_styled_text(
-                    dwrite, cache, &node.font, tokens, c.display_str(), 16.0, 500,
-                );
-                let iw = idx_w + tw + 18.0;
+            if rs.view.expanded && !rs.view.expanded_rows.is_empty() {
+                let row_pad_x = 6.0f32;
+                let row_pad_y = 2.0f32;
+                let row_gap = 4.0f32;
+                let mut total_w = 0.0f32;
+                let mut total_h = 0.0f32;
                 if is_vertical {
-                    total_w = total_w.max(iw);
-                    total_h += item_h;
-                    if i + 1 < rs.view.candidates.len() {
-                        total_h += gap;
+                    for (r_idx, row) in rs.view.expanded_rows.iter().enumerate() {
+                        let mut col_w = 0.0f32;
+                        let mut col_h = row_pad_y * 2.0;
+                        for (i, c) in row.iter().enumerate() {
+                            let (tw, _) = measure_styled_text(
+                                dwrite, cache, &node.font, tokens, c.display_str(), 16.0, 500,
+                            );
+                            col_w = col_w.max(idx_w + tw + 18.0);
+                            col_h += item_h;
+                            if i + 1 < row.len() {
+                                col_h += gap;
+                            }
+                        }
+                        total_w += col_w + row_pad_x * 2.0;
+                        if r_idx + 1 < rs.view.expanded_rows.len() {
+                            total_w += row_gap;
+                        }
+                        total_h = total_h.max(col_h);
                     }
                 } else {
-                    total_w += iw;
-                    if i + 1 < rs.view.candidates.len() {
-                        total_w += gap;
+                    let row_h = item_h + row_pad_y * 2.0;
+                    for (r_idx, row) in rs.view.expanded_rows.iter().enumerate() {
+                        let mut row_w = row_pad_x * 2.0 + 2.0;
+                        for (i, c) in row.iter().enumerate() {
+                            let (tw, _) = measure_styled_text(
+                                dwrite, cache, &node.font, tokens, c.display_str(), 16.0, 500,
+                            );
+                            row_w += idx_w + tw + 18.0;
+                            if i + 1 < row.len() {
+                                row_w += gap;
+                            }
+                        }
+                        total_w = total_w.max(row_w);
+                        total_h += row_h;
+                        if r_idx + 1 < rs.view.expanded_rows.len() {
+                            total_h += row_gap;
+                        }
                     }
-                    total_h = item_h;
                 }
-            }
-            if rs.view.candidates.is_empty() {
-                (0.0, 0.0)
-            } else {
                 (total_w.max(0.0), total_h.max(item_h))
+            } else {
+                let mut total_w = 0.0f32;
+                let mut total_h = 0.0f32;
+                for (i, c) in rs.view.candidates.iter().enumerate() {
+                    let (tw, _) = measure_styled_text(
+                        dwrite, cache, &node.font, tokens, c.display_str(), 16.0, 500,
+                    );
+                    let iw = idx_w + tw + 18.0;
+                    if is_vertical {
+                        total_w = total_w.max(iw);
+                        total_h += item_h;
+                        if i + 1 < rs.view.candidates.len() {
+                            total_h += gap;
+                        }
+                    } else {
+                        total_w += iw;
+                        if i + 1 < rs.view.candidates.len() {
+                            total_w += gap;
+                        }
+                        total_h = item_h;
+                    }
+                }
+                if rs.view.candidates.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    (total_w.max(0.0), total_h.max(item_h))
+                }
             }
         }
         NodeType::KbHeader | NodeType::KbCandidateStrip | NodeType::KbCanvas | NodeType::KbActionBar => {
@@ -1319,6 +1373,14 @@ fn draw_candidate_list(
     let item_h = node.layout.height.unwrap_or(34.0);
     let base_rad = node.style.radius.map(|r| r.max_radius()).unwrap_or(8.5);
 
+    if rs.view.expanded && !rs.view.expanded_rows.is_empty() {
+        draw_expanded_candidate_list(
+            dc, dwrite, node, &inner, tokens, rs, cache, frame, opacity,
+            is_vertical, show_idx, idx_w, gap, item_h, base_rad,
+        );
+        return;
+    }
+
     let mut cx = inner.left;
     let mut cy = inner.top;
     for (i, cand) in rs.view.candidates.iter().enumerate() {
@@ -1408,6 +1470,295 @@ fn draw_candidate_list(
             cx += iw + gap;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_expanded_candidate_list(
+    dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    node: &SkinNode,
+    inner: &D2D_RECT_F,
+    tokens: &SkinTokens,
+    rs: &RenderState<'_>,
+    cache: &mut MediaCache,
+    frame: &mut SurfaceFrameInfo,
+    opacity: f32,
+    is_vertical: bool,
+    show_idx: bool,
+    idx_w: f32,
+    gap: f32,
+    item_h: f32,
+    base_rad: f32,
+) {
+    let row_pad_x = 6.0f32;
+    let row_pad_y = 2.0f32;
+    let row_gap = 4.0f32;
+    let row_rad = (base_rad + 1.5).min(10.0);
+    let mut row_bg = resolve_d2d_color("$colors.accent_soft", tokens, [0.388, 0.400, 0.945, 0.14]);
+    row_bg.a *= opacity;
+    let mut row_bd = resolve_d2d_color("$colors.accent_border", tokens, [0.388, 0.400, 0.945, 0.38]);
+    row_bd.a *= opacity;
+    let mut row_bar = resolve_d2d_color("$colors.accent", tokens, [0.310, 0.275, 0.898, 0.95]);
+    row_bar.a *= opacity;
+
+    let stride = rs.view.page_size.max(1);
+
+    if is_vertical {
+        let mut col_x = inner.left;
+        for (row_idx, row) in rs.view.expanded_rows.iter().enumerate() {
+            let is_active_row = row_idx == rs.view.expanded_active_row;
+            let page_num = rs.view.expanded_start_page + row_idx;
+            let mut max_iw = 0.0f32;
+            for c in row {
+                let (tw, _) = measure_styled_text(dwrite, cache, &node.font, tokens, c.display_str(), 16.0, 500);
+                max_iw = max_iw.max(idx_w + tw + 18.0);
+            }
+            let col_w = max_iw + row_pad_x * 2.0;
+            let col_rect = D2D_RECT_F {
+                left: col_x,
+                top: inner.top,
+                right: col_x + col_w,
+                bottom: inner.bottom,
+            };
+            if is_active_row {
+                unsafe {
+                    if let Ok(br) = dc.CreateSolidColorBrush(&row_bg, None) {
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: col_rect, radiusX: row_rad, radiusY: row_rad },
+                            &br,
+                        );
+                    }
+                    if let Ok(br) = dc.CreateSolidColorBrush(&row_bd, None) {
+                        dc.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: col_rect.left + 0.5,
+                                    top: col_rect.top + 0.5,
+                                    right: col_rect.right - 0.5,
+                                    bottom: col_rect.bottom - 0.5,
+                                },
+                                radiusX: row_rad,
+                                radiusY: row_rad,
+                            },
+                            &br,
+                            1.0,
+                            None,
+                        );
+                    }
+                    if let Ok(br) = dc.CreateSolidColorBrush(&row_bar, None) {
+                        let bar = D2D_RECT_F {
+                            left: col_rect.left + 6.0,
+                            top: col_rect.top + 1.5,
+                            right: col_rect.right - 6.0,
+                            bottom: col_rect.top + 4.5,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: bar, radiusX: 1.5, radiusY: 1.5 },
+                            &br,
+                        );
+                    }
+                }
+            }
+            let mut cy = inner.top + row_pad_y;
+            let row_op = if is_active_row { opacity } else { opacity * 0.84 };
+            let idx_op = if is_active_row { opacity } else { opacity * 0.50 };
+            for (col_idx, cand) in row.iter().enumerate() {
+                let rect = D2D_RECT_F {
+                    left: col_x + row_pad_x,
+                    top: cy,
+                    right: col_x + row_pad_x + max_iw,
+                    bottom: cy + item_h,
+                };
+                let flat_idx = row_idx * stride + col_idx;
+                let is_sel = is_active_row && col_idx == rs.view.selected_in_page;
+                let is_hov = rs.hover_cand == Some(flat_idx);
+                draw_single_candidate_item(
+                    dc, dwrite, node, &rect, tokens, cache, cand, col_idx,
+                    is_sel, is_hov, show_idx, idx_w, base_rad, row_op, idx_op,
+                );
+                frame.hits.push(HitRegion {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                    kind: HitKind::ExpandedCandidate {
+                        page: page_num,
+                        slot: col_idx,
+                        flat_idx,
+                    },
+                });
+                cy += item_h + gap;
+            }
+            col_x += col_w + row_gap;
+        }
+        return;
+    }
+
+    let row_h = item_h + row_pad_y * 2.0;
+    let mut ry = inner.top;
+    for (row_idx, row) in rs.view.expanded_rows.iter().enumerate() {
+        let is_active_row = row_idx == rs.view.expanded_active_row;
+        let page_num = rs.view.expanded_start_page + row_idx;
+        let row_rect = D2D_RECT_F {
+            left: inner.left,
+            top: ry,
+            right: inner.right,
+            bottom: ry + row_h,
+        };
+        if is_active_row {
+            unsafe {
+                if let Ok(br) = dc.CreateSolidColorBrush(&row_bg, None) {
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: row_rect, radiusX: row_rad, radiusY: row_rad },
+                        &br,
+                    );
+                }
+                if let Ok(br) = dc.CreateSolidColorBrush(&row_bd, None) {
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: row_rect.left + 0.5,
+                                top: row_rect.top + 0.5,
+                                right: row_rect.right - 0.5,
+                                bottom: row_rect.bottom - 0.5,
+                            },
+                            radiusX: row_rad,
+                            radiusY: row_rad,
+                        },
+                        &br,
+                        1.0,
+                        None,
+                    );
+                }
+                if let Ok(br) = dc.CreateSolidColorBrush(&row_bar, None) {
+                    let bar = D2D_RECT_F {
+                        left: row_rect.left + 2.0,
+                        top: row_rect.top + 6.0,
+                        right: row_rect.left + 5.0,
+                        bottom: row_rect.bottom - 6.0,
+                    };
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: bar, radiusX: 1.5, radiusY: 1.5 },
+                        &br,
+                    );
+                }
+            }
+        }
+
+        let mut cx = inner.left + row_pad_x + 2.0;
+        let cy = ry + row_pad_y;
+        let row_op = if is_active_row { opacity } else { opacity * 0.84 };
+        let idx_op = if is_active_row { opacity } else { opacity * 0.50 };
+        for (col_idx, cand) in row.iter().enumerate() {
+            let (tw, _) = measure_styled_text(dwrite, cache, &node.font, tokens, cand.display_str(), 16.0, 500);
+            let iw = idx_w + tw + 18.0;
+            let rect = D2D_RECT_F {
+                left: cx,
+                top: cy,
+                right: cx + iw,
+                bottom: cy + item_h,
+            };
+            let flat_idx = row_idx * stride + col_idx;
+            let is_sel = is_active_row && col_idx == rs.view.selected_in_page;
+            let is_hov = rs.hover_cand == Some(flat_idx);
+            draw_single_candidate_item(
+                dc, dwrite, node, &rect, tokens, cache, cand, col_idx,
+                is_sel, is_hov, show_idx, idx_w, base_rad, row_op, idx_op,
+            );
+            frame.hits.push(HitRegion {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+                kind: HitKind::ExpandedCandidate {
+                    page: page_num,
+                    slot: col_idx,
+                    flat_idx,
+                },
+            });
+            cx += iw + gap;
+        }
+        ry += row_h + row_gap;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_candidate_item(
+    dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    node: &SkinNode,
+    rect: &D2D_RECT_F,
+    tokens: &SkinTokens,
+    cache: &mut MediaCache,
+    cand: &crate::protocol::UiCandidate,
+    slot_idx: usize,
+    is_sel: bool,
+    is_hov: bool,
+    show_idx: bool,
+    idx_w: f32,
+    base_rad: f32,
+    text_opacity: f32,
+    idx_opacity: f32,
+) {
+    let ovr = if is_sel {
+        node.states.get("selected")
+    } else if is_hov {
+        node.states.get("hover")
+    } else if cand.action.is_some() {
+        node.states.get("action")
+    } else {
+        None
+    };
+    let st = merge_style(&node.style, ovr);
+    let rad = st.radius.map(|r| r.max_radius()).unwrap_or(base_rad);
+
+    if let Some(bg) = &st.background {
+        if let Some(br) = create_bg_brush(dc, rect, bg, tokens, text_opacity) {
+            unsafe {
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *rect, radiusX: rad, radiusY: rad }, &br);
+            }
+        }
+    }
+    if let Some(bd) = &st.border {
+        draw_border(dc, rect, st.radius.or(Some(RadiusDef::Uniform(rad))), bd, tokens, text_opacity);
+    }
+
+    if show_idx {
+        let idx_font = FontStyle {
+            family: node.font.family.clone(),
+            size: Some((node.font.size.unwrap_or(16.0) - 3.5).max(10.0)),
+            weight: Some(600),
+            align: Some("center".to_string()),
+            color: st.color.clone().or_else(|| node.style.color.clone()),
+            ..Default::default()
+        };
+        let idx_rect = D2D_RECT_F {
+            left: rect.left + 4.0,
+            top: rect.top,
+            right: rect.left + idx_w,
+            bottom: rect.bottom,
+        };
+        draw_styled_text(
+            dc, dwrite, cache, &idx_font, tokens, &(slot_idx + 1).to_string(), &idx_rect, 12.5, 600, "center", idx_opacity,
+        );
+    }
+
+    let mut txt_font = node.font.clone();
+    if let Some(fo) = ovr.and_then(|o| o.font.as_ref()) {
+        if fo.color.is_some() { txt_font.color = fo.color.clone(); }
+        if fo.weight.is_some() { txt_font.weight = fo.weight; }
+        if fo.size.is_some() { txt_font.size = fo.size; }
+        if fo.family.is_some() { txt_font.family = fo.family.clone(); }
+    }
+    let txt_rect = D2D_RECT_F {
+        left: rect.left + idx_w + 1.0,
+        top: rect.top,
+        right: rect.right - 6.0,
+        bottom: rect.bottom,
+    };
+    draw_styled_text(
+        dc, dwrite, cache, &txt_font, tokens, cand.display_str(), &txt_rect, 16.0, 500, "left", text_opacity,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1750,6 +2101,7 @@ pub fn render_preview_png(
         active_scheme: "xiaohe".to_string(),
         active_layout: "qwerty".to_string(),
         ai_suggestion: Some("天气不错".to_string()),
+        ..Default::default()
     };
     let kb_layout = KeyboardLayout::qwerty_staggered();
     let rs = RenderState {
@@ -1915,5 +2267,103 @@ mod tests {
                 std::fs::write(out.join(format!("{surf}.png")), png).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn expanded_multi_row_candidate_layout_and_hit_regions() {
+        let renderer = D2dRenderer::new().expect("D2D renderer init");
+        let skin = zime_runtime::skin::SkinManager::builtin_default_skin();
+        let make_row = |prefix: &str| -> Vec<crate::protocol::UiCandidate> {
+            (1..=5)
+                .map(|i| crate::protocol::UiCandidate {
+                    text: format!("{prefix}{i}"),
+                    display_text: None,
+                    score: 1.0,
+                    segments: vec![],
+                    action: None,
+                })
+                .collect()
+        };
+        let row0 = make_row("一");
+        let row1 = make_row("二");
+        let row2 = make_row("三");
+
+        let collapsed_view = CandidateViewState {
+            visible: true,
+            raw_display: "ni".to_string(),
+            candidates: row0.clone(),
+            page: 0,
+            page_size: 7,
+            selected_in_page: 0,
+            total_pages: 3,
+            ..Default::default()
+        };
+        let expanded_view = CandidateViewState {
+            visible: true,
+            raw_display: "ni".to_string(),
+            candidates: row1.clone(),
+            page: 1,
+            page_size: 7,
+            selected_in_page: 0,
+            total_pages: 3,
+            expanded: true,
+            expanded_rows: vec![row0, row1, row2],
+            expanded_active_row: 1,
+            expanded_start_page: 0,
+            ..Default::default()
+        };
+
+        let mut cache = MediaCache::new();
+        let rs_col = RenderState {
+            view: &collapsed_view,
+            is_dark: false,
+            time_ms: 0,
+            skin_dir: None,
+            hover_cand: None,
+            hover_action: None,
+            punctuation_mode: PunctuationMode::Chinese,
+            script_mode: ScriptMode::Simplified,
+            today_chars: 0,
+            wpm: 0,
+            kb_layout: None,
+            kb_hover_norm: None,
+            kb_last_tap_norm: None,
+            kb_pressing: false,
+        };
+        let f_col = measure_surface(&skin, "candidate", &rs_col, renderer.dwrite(), &mut cache);
+
+        let rs_exp = RenderState {
+            view: &expanded_view,
+            ..rs_col
+        };
+        let mut f_exp = measure_surface(&skin, "candidate", &rs_exp, renderer.dwrite(), &mut cache);
+        assert!(
+            f_exp.card_h > f_col.card_h + 60.0,
+            "expanded 3-row card height ({}) should be significantly taller than collapsed ({})",
+            f_exp.card_h,
+            f_col.card_h
+        );
+
+        let px_w = f_exp.win_w_dip.ceil().max(1.0) as u32;
+        let px_h = f_exp.win_h_dip.ceil().max(1.0) as u32;
+        let _bgra = renderer
+            .render_to_bgra(px_w, px_h, 1.0, |dc, dw| {
+                draw_surface(dc, dw, &skin, "candidate", &mut f_exp, &rs_exp, &mut cache);
+            })
+            .expect("expanded render failed");
+
+        let exp_hits: Vec<_> = f_exp
+            .hits
+            .iter()
+            .filter_map(|h| match h.kind {
+                HitKind::ExpandedCandidate { page, slot, .. } => Some((page, slot, h.top, h.bottom)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exp_hits.len(), 15, "expected 3 rows x 5 candidates hit regions");
+        let row0_top = exp_hits.iter().find(|x| x.0 == 0 && x.1 == 0).unwrap().2;
+        let row1_top = exp_hits.iter().find(|x| x.0 == 1 && x.1 == 0).unwrap().2;
+        let row2_top = exp_hits.iter().find(|x| x.0 == 2 && x.1 == 0).unwrap().2;
+        assert!(row0_top < row1_top && row1_top < row2_top, "expanded rows must stack vertically");
     }
 }

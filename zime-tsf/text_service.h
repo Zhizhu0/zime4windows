@@ -85,6 +85,10 @@ private:
     bool InitDisplayAttrAtom();
     void CreateSyncWindow();
     void DestroySyncWindow();
+    BOOL OnOverlayCopyData(const COPYDATASTRUCT* cds);
+    void HideOverlayWindow();
+    void DestroyOverlayWindow();
+    static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool IsDocumentDisabled(ITfDocumentMgr* docMgr) const;
     bool IsKeyboardDisabled(ITfContext* pic) const;
@@ -94,6 +98,7 @@ private:
     bool IsForegroundInputThread() const;
     bool NotifyFocusIn();
     void EnsureServerFocus();
+    void FinalizeInterruptedComposition(ITfContext* ctx, const ServerReply& rep);
     void HandleContextDisabled(bool markLangBarDisabled);
 
     void ApplyServerReply(ITfContext* pic, const ServerReply& reply);
@@ -134,6 +139,9 @@ private:
     mutable bool m_lastContextIsPassword = false;
     TfGuidAtom m_displayAttrAtom = TF_INVALID_GUIDATOM;
     HWND m_syncHwnd = nullptr;
+    HWND m_overlayHwnd = nullptr;
+    DWORD m_overlayBand = 0;
+    HWND m_overlayOwner = nullptr;
     uint64_t m_sessionId = 0;
     UINT m_modAloneVk = 0;
     ULONGLONG m_modDownTick = 0;

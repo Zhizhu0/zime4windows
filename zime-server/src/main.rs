@@ -399,7 +399,7 @@ fn main() {
             toggle_notifier(UiEvent::ToggleSoftKeyboard);
         }),
         Arc::new(move |tab| {
-            toolbox_notifier(UiEvent::OpenToolbox(tab));
+            toolbox_notifier(UiEvent::OpenToolbox { tab, pinned: true });
         }),
         shared_port.clone(),
         data_dir_provider.clone(),
@@ -464,7 +464,11 @@ fn main() {
     };
 
     let toolbox_win = match retry_boot_init("ToolboxWindow::new", || {
-        ToolboxWindow::new(toolbox_runtime.clone())
+        ToolboxWindow::new(
+            toolbox_runtime.clone(),
+            shared_port.clone(),
+            data_dir_provider.clone(),
+        )
     }) {
         Ok(w) => w,
         Err(e) => {
@@ -749,7 +753,7 @@ unsafe extern "system" fn host_wnd_proc(
             let mut latest_cand: Option<protocol::CandidateViewState> = None;
             let mut need_refresh_cand = false;
             let mut need_open_settings = false;
-            let mut open_toolbox_tab: Option<String> = None;
+            let mut open_toolbox_req: Option<(String, bool)> = None;
             let mut need_toggle_kb = false;
             let mut need_show_menu = false;
             let mut need_sync_kb = false;
@@ -766,8 +770,8 @@ unsafe extern "system" fn host_wnd_proc(
                     UiEvent::OpenSettings => {
                         need_open_settings = true;
                     }
-                    UiEvent::OpenToolbox(tab) => {
-                        open_toolbox_tab = Some(tab);
+                    UiEvent::OpenToolbox { tab, pinned } => {
+                        open_toolbox_req = Some((tab, pinned));
                     }
                     UiEvent::ToggleSoftKeyboard => {
                         need_toggle_kb = true;
@@ -801,7 +805,7 @@ unsafe extern "system" fn host_wnd_proc(
             if need_open_settings && app.settings_port != 0 {
                 open_settings_window(app.settings_port, &(app.data_dir_provider)());
             }
-            if let Some(tab) = open_toolbox_tab {
+            if let Some((tab, pinned)) = open_toolbox_req {
                 let caret = app
                     .shared_engine
                     .lock()
@@ -809,7 +813,7 @@ unsafe extern "system" fn host_wnd_proc(
                     .map(|mgr| mgr.view_state().caret)
                     .unwrap_or([0; 4]);
                 let parsed_tab = zime_runtime::ToolboxTab::from_str_lossy(&tab);
-                app.toolbox_win.open(parsed_tab, caret);
+                app.toolbox_win.open(parsed_tab, caret, pinned);
             }
             if need_toggle_kb {
                 app.soft_kb_win.toggle();

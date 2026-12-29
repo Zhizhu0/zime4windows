@@ -9,15 +9,17 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    KillTimer, LoadCursorW, RegisterClassExW, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SW_HIDE, WM_COPYDATA, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use zime_runtime::skin::{SkinManager, SkinPackage, SkinSettings};
 use zime_runtime::{PunctuationMode, ScriptMode};
@@ -30,6 +32,88 @@ use crate::skin_render::{draw_surface, measure_surface, HitKind, HitRegion, Rend
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const ANIM_TIMER_ID: usize = 1;
+const ZIME_OVERLAY_MAGIC: usize = 0x5A49_4D45; // "ZIME"
+const ZBID_DESKTOP: u32 = 1;
+
+#[repr(C)]
+struct ZimeOverlayHeader {
+    visible: u32,
+    win_x: i32,
+    win_y: i32,
+    px_w: u32,
+    px_h: u32,
+}
+
+fn query_window_band(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        return ZBID_DESKTOP;
+    }
+    type GetWindowBandFn = unsafe extern "system" fn(HWND, *mut u32) -> i32;
+    unsafe {
+        let Ok(huser) = GetModuleHandleW(w!("user32.dll")) else {
+            return ZBID_DESKTOP;
+        };
+        let Some(proc) = GetProcAddress(huser, windows::core::s!("GetWindowBand")) else {
+            return ZBID_DESKTOP;
+        };
+        let f: GetWindowBandFn = std::mem::transmute(proc);
+        let mut band = ZBID_DESKTOP;
+        if f(hwnd, &mut band) != 0 {
+            band
+        } else {
+            ZBID_DESKTOP
+        }
+    }
+}
+
+fn send_tsf_overlay(
+    target_hwnd: u64,
+    visible: bool,
+    win_x: i32,
+    win_y: i32,
+    px_w: u32,
+    px_h: u32,
+    pixels: &[u8],
+) -> bool {
+    if target_hwnd == 0 {
+        return false;
+    }
+    let hdr = ZimeOverlayHeader {
+        visible: if visible { 1 } else { 0 },
+        win_x,
+        win_y,
+        px_w,
+        px_h,
+    };
+    let hdr_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const ZimeOverlayHeader) as *const u8,
+            std::mem::size_of::<ZimeOverlayHeader>(),
+        )
+    };
+    let mut payload = Vec::with_capacity(hdr_bytes.len() + pixels.len());
+    payload.extend_from_slice(hdr_bytes);
+    payload.extend_from_slice(pixels);
+
+    let cds = COPYDATASTRUCT {
+        dwData: ZIME_OVERLAY_MAGIC,
+        cbData: payload.len() as u32,
+        lpData: payload.as_mut_ptr() as *mut core::ffi::c_void,
+    };
+    let mut result: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            HWND(target_hwnd as *mut core::ffi::c_void),
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            80,
+            Some(&mut result),
+        )
+    };
+    ok.0 != 0 && result != 0
+}
 
 fn wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -78,6 +162,7 @@ struct CandidateInner {
     dpi_scale: f32,
     anim_start: Instant,
     timer_active: bool,
+    last_overlay_hwnd: u64,
     renderer: D2dRenderer,
     cache: MediaCache,
 }
@@ -136,6 +221,7 @@ impl CandidateWindow {
                 dpi_scale: 1.0,
                 anim_start: Instant::now(),
                 timer_active: false,
+                last_overlay_hwnd: 0,
                 renderer,
                 cache: MediaCache::new(),
             }));
@@ -208,6 +294,11 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
     };
     if !g.state.visible || g.state.raw_display.is_empty() || !g.skin.surfaces.candidate.enabled {
         update_anim_timer(hwnd, &mut g, false);
+        if g.last_overlay_hwnd != 0 {
+            let prev = g.last_overlay_hwnd;
+            g.last_overlay_hwnd = 0;
+            let _ = send_tsf_overlay(prev, false, 0, 0, 0, 0, &[]);
+        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -252,7 +343,16 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
     let time_ms = g.anim_start.elapsed().as_millis() as u64;
     let caret_off = g.skin.surfaces.candidate.caret_offset.unwrap_or([0.0, 6.0]);
 
-    let (win_x, win_y, px_w, px_h, new_hits) = {
+    let fg_band = unsafe { query_window_band(GetForegroundWindow()) };
+    let active_tsf_hwnd = g
+        .engine
+        .lock()
+        .map(|m| m.active_tsf_hwnd())
+        .unwrap_or(0);
+    let use_tsf_overlay = fg_band > ZBID_DESKTOP && active_tsf_hwnd != 0;
+    let prev_overlay_hwnd = g.last_overlay_hwnd;
+
+    let (win_x, win_y, px_w, px_h, new_hits, overlay_used_hwnd) = {
         let InnerParts {
             ref renderer,
             ref mut cache,
@@ -268,8 +368,6 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
             ..
         } = &mut *g;
 
-        let orig_caret = state.caret;
-        let _ = orig_caret;
         let mut state_adj = state.clone();
         state_adj.caret = effective_caret;
         let rs = RenderState {
@@ -294,10 +392,10 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
         let px_h = (frame.win_h_dip * dpi_scale).ceil().max(1.0) as i32;
 
         // Anchor the main card (not out-of-bounds stickers) to the caret.
-        let mut wx = state.caret[0] + (caret_off[0] * dpi_scale) as i32
+        let mut wx = effective_caret[0] + (caret_off[0] * dpi_scale) as i32
             - (frame.card_origin_x * dpi_scale) as i32;
         let caret_bottom =
-            state.caret[1] + state.caret[3].max(20) + (caret_off[1] * dpi_scale) as i32;
+            effective_caret[1] + effective_caret[3].max(20) + (caret_off[1] * dpi_scale) as i32;
         let mut wy = caret_bottom - (frame.card_origin_y * dpi_scale) as i32;
 
         if wx + px_w > work_rect.right {
@@ -307,7 +405,7 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
             wx = work_rect.left;
         }
         if wy + px_h > work_rect.bottom {
-            let above = state.caret[1]
+            let above = effective_caret[1]
                 - ((frame.card_origin_y + frame.card_h) * dpi_scale) as i32
                 - (4.0 * dpi_scale) as i32;
             wy = above.max(work_rect.top);
@@ -316,11 +414,49 @@ fn render_candidate_window(hwnd: HWND, inner_mutex: &Mutex<CandidateInner>) {
             wy = work_rect.top;
         }
 
-        renderer.render_to_layered_window(hwnd, wx, wy, px_w, px_h, dpi_scale, |dc, dw| {
-            draw_surface(dc, dw, skin, "candidate", &mut frame, &rs, cache);
-        });
-        (wx, wy, px_w, px_h, frame.hits)
+        let mut used_overlay = 0u64;
+        if use_tsf_overlay {
+            if let Some(pixels) =
+                renderer.render_to_bgra(px_w as u32, px_h as u32, dpi_scale, |dc, dw| {
+                    draw_surface(dc, dw, skin, "candidate", &mut frame, &rs, cache);
+                })
+            {
+                let sent = send_tsf_overlay(
+                    active_tsf_hwnd,
+                    true,
+                    wx,
+                    wy,
+                    px_w as u32,
+                    px_h as u32,
+                    &pixels,
+                );
+                if sent {
+                    used_overlay = active_tsf_hwnd;
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                } else {
+                    zime_runtime::logger::log_line(
+                        "UI",
+                        &format!(
+                            "tsf_overlay send failed band={} hwnd=0x{:X}, falling back to desktop window",
+                            fg_band, active_tsf_hwnd
+                        ),
+                    );
+                }
+            }
+        }
+        if used_overlay == 0 {
+            renderer.render_to_layered_window(hwnd, wx, wy, px_w, px_h, dpi_scale, |dc, dw| {
+                draw_surface(dc, dw, skin, "candidate", &mut frame, &rs, cache);
+            });
+        }
+        (wx, wy, px_w, px_h, frame.hits, used_overlay)
     };
+    if prev_overlay_hwnd != 0 && prev_overlay_hwnd != overlay_used_hwnd {
+        let _ = send_tsf_overlay(prev_overlay_hwnd, false, 0, 0, 0, 0, &[]);
+    }
+    g.last_overlay_hwnd = overlay_used_hwnd;
     let _ = (win_x, win_y, px_w, px_h);
     g.hits = new_hits;
 }
@@ -360,6 +496,10 @@ unsafe extern "system" fn cand_wnd_proc(
                             match &hr.kind {
                                 HitKind::Candidate(i) => {
                                     new_cand = Some(*i);
+                                    break;
+                                }
+                                HitKind::ExpandedCandidate { flat_idx, .. } => {
+                                    new_cand = Some(*flat_idx);
                                     break;
                                 }
                                 HitKind::Action(a) => {
@@ -416,6 +556,9 @@ unsafe extern "system" fn cand_wnd_proc(
                     if let Ok(mut mgr) = eng.lock() {
                         match kind {
                             HitKind::Candidate(slot) => mgr.select_page_candidate_external(slot),
+                            HitKind::ExpandedCandidate { page, slot, .. } => {
+                                mgr.select_candidate_at_page_external(page, slot)
+                            }
                             HitKind::AiSuggestion => mgr.commit_ai_suggestion_external(),
                             HitKind::PrevPage => mgr.turn_page_external(-1),
                             HitKind::NextPage => mgr.turn_page_external(1),

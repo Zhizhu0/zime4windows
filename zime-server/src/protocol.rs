@@ -164,6 +164,10 @@ pub struct CandidateViewState {
     pub active_scheme: String,
     pub active_layout: String,
     pub ai_suggestion: Option<String>,
+    pub expanded: bool,
+    pub expanded_rows: Vec<Vec<UiCandidate>>,
+    pub expanded_active_row: usize,
+    pub expanded_start_page: usize,
 }
 
 impl Default for CandidateViewState {
@@ -185,6 +189,10 @@ impl Default for CandidateViewState {
             active_scheme: "小鹤".to_string(),
             active_layout: "qwerty".to_string(),
             ai_suggestion: None,
+            expanded: false,
+            expanded_rows: Vec::new(),
+            expanded_active_row: 0,
+            expanded_start_page: 0,
         }
     }
 }

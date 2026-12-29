@@ -27,7 +27,7 @@ pub enum UiEvent {
     CandidateChanged(CandidateViewState),
     RefreshCandidate,
     OpenSettings,
-    OpenToolbox(String),
+    OpenToolbox { tab: String, pinned: bool },
     ToggleSoftKeyboard,
     ShowContextMenu,
     ConfigChanged,
@@ -50,6 +50,10 @@ pub struct EngineManager {
     runtime: SharedRuntime,
     active_session_id: u64,
     active_tsf_hwnd: u64,
+    /// When a new session's `FocusIn` arrives before the previous session's `FocusOut`/`Reset`,
+    /// stash the previous session's interrupt commit result so its late `FocusOut`/`Reset` still
+    /// receives the exact configured commit/clear decision.
+    pending_interrupt: Option<(u64, Option<String>)>,
     pending_sync: VecDeque<PendingTsfSync>,
     last_touch: Option<TouchInfo>,
     ui_notifier: Option<Arc<dyn Fn(UiEvent) + Send + Sync>>,
@@ -68,6 +72,7 @@ impl EngineManager {
             runtime: shared_rt.clone(),
             active_session_id: 0,
             active_tsf_hwnd: 0,
+            pending_interrupt: None,
             pending_sync: VecDeque::new(),
             last_touch: None,
             ui_notifier: None,
@@ -90,7 +95,10 @@ impl EngineManager {
             rt.set_event_notifier(Arc::new(move |ev: RuntimeEvent| match ev {
                 RuntimeEvent::CandidateChanged => cb(UiEvent::RefreshCandidate),
                 RuntimeEvent::OpenSettings => cb(UiEvent::OpenSettings),
-                RuntimeEvent::OpenToolbox(tab) => cb(UiEvent::OpenToolbox(tab.as_str().to_string())),
+                RuntimeEvent::OpenToolbox(tab) => cb(UiEvent::OpenToolbox {
+                    tab: tab.as_str().to_string(),
+                    pinned: false,
+                }),
                 RuntimeEvent::ToggleSoftKeyboard => cb(UiEvent::ToggleSoftKeyboard),
                 RuntimeEvent::ShowContextMenu(_, _) => cb(UiEvent::ShowContextMenu),
                 RuntimeEvent::ConfigChanged | RuntimeEvent::ModeChanged => {
@@ -163,6 +171,10 @@ impl EngineManager {
     }
 
     // ---- UI Helpers for Direct2D Candidate Bar & Soft Keyboard ----
+
+    pub fn active_tsf_hwnd(&self) -> u64 {
+        self.active_tsf_hwnd
+    }
 
     pub fn view_state(&self) -> CandidateViewState {
         if let Ok(rt) = self.runtime.lock() {
@@ -307,6 +319,15 @@ impl EngineManager {
     pub fn select_page_candidate_external(&mut self, slot_in_page: usize) {
         let outcome = if let Ok(mut rt) = self.runtime.lock() {
             rt.select_page_slot(slot_in_page)
+        } else {
+            return;
+        };
+        self.deliver_external_outcome(outcome);
+    }
+
+    pub fn select_candidate_at_page_external(&mut self, page: usize, slot_in_page: usize) {
+        let outcome = if let Ok(mut rt) = self.runtime.lock() {
+            rt.select_candidate_at_page(page, slot_in_page)
         } else {
             return;
         };
@@ -544,6 +565,8 @@ impl EngineManager {
                                 prev_session, session_id, pid, hwnd
                             ),
                         );
+                        let prev_commit = rt.on_focus_out();
+                        self.pending_interrupt = Some((prev_session, prev_commit));
                     }
                     rt.on_focus_in(switched);
                     (rt.is_passthrough(), rt.wants_ctrl_alt_combos())
@@ -563,6 +586,12 @@ impl EngineManager {
                 }
             }
             ClientRequest::FocusOut { session_id } => {
+                let mut commit = None;
+                if let Some((pending_sid, _)) = self.pending_interrupt {
+                    if pending_sid == session_id {
+                        commit = self.pending_interrupt.take().and_then(|(_, c)| c);
+                    }
+                }
                 if self.active_session_id == session_id {
                     self.active_session_id = 0;
                     self.active_tsf_hwnd = 0;
@@ -572,7 +601,11 @@ impl EngineManager {
                         if rt.is_composing() {
                             log_line("TSF", &format!("focus_out sid={}", session_id));
                         }
-                        rt.on_focus_out();
+                        if commit.is_none() {
+                            commit = rt.on_focus_out();
+                        } else {
+                            let _ = rt.on_focus_out();
+                        }
                     }
                     self.emit_candidate_state();
                 }
@@ -580,7 +613,7 @@ impl EngineManager {
                 ServerResponse {
                     eaten: false,
                     preedit: String::new(),
-                    commit: None,
+                    commit,
                     composing: false,
                     passthrough,
                     wants_ctrl_alt_combos: wants_combos,
@@ -623,6 +656,12 @@ impl EngineManager {
                 }
             }
             ClientRequest::Reset { session_id } => {
+                let mut commit = None;
+                if let Some((pending_sid, _)) = self.pending_interrupt {
+                    if pending_sid == session_id {
+                        commit = self.pending_interrupt.take().and_then(|(_, c)| c);
+                    }
+                }
                 if self.active_session_id == 0 || self.active_session_id == session_id {
                     self.pending_sync.clear();
                     self.last_touch = None;
@@ -636,7 +675,11 @@ impl EngineManager {
                                 ),
                             );
                         }
-                        rt.on_reset();
+                        if commit.is_none() {
+                            commit = rt.on_reset();
+                        } else {
+                            let _ = rt.on_reset();
+                        }
                     }
                     self.emit_candidate_state();
                 }
@@ -644,7 +687,7 @@ impl EngineManager {
                 ServerResponse {
                     eaten: false,
                     preedit: String::new(),
-                    commit: None,
+                    commit,
                     composing: false,
                     passthrough,
                     wants_ctrl_alt_combos: wants_combos,
@@ -898,26 +941,31 @@ fn win32_is_pid_foreground(pid: u32) -> bool {
     }
 }
 
+fn adapt_ui_candidate(c: zime_runtime::UiCandidate) -> UiCandidate {
+    UiCandidate {
+        text: c.text,
+        display_text: c.display_text,
+        score: c.score,
+        segments: c
+            .segments
+            .into_iter()
+            .map(|s| UiSegment {
+                raw: s.raw,
+                text: s.text,
+                channel: parse_channel_kind(&s.channel),
+            })
+            .collect(),
+        action: c.action,
+    }
+}
+
 fn adapt_view_state(rt: &ZimeRuntime, last_touch: Option<TouchInfo>) -> CandidateViewState {
     let rv = rt.view_state();
-    let candidates = rv
-        .candidates
+    let candidates = rv.candidates.into_iter().map(adapt_ui_candidate).collect();
+    let expanded_rows = rv
+        .expanded_rows
         .into_iter()
-        .map(|c| UiCandidate {
-            text: c.text,
-            display_text: c.display_text,
-            score: c.score,
-            segments: c
-                .segments
-                .into_iter()
-                .map(|s| UiSegment {
-                    raw: s.raw,
-                    text: s.text,
-                    channel: parse_channel_kind(&s.channel),
-                })
-                .collect(),
-            action: c.action,
-        })
+        .map(|row| row.into_iter().map(adapt_ui_candidate).collect())
         .collect();
 
     CandidateViewState {
@@ -937,6 +985,10 @@ fn adapt_view_state(rt: &ZimeRuntime, last_touch: Option<TouchInfo>) -> Candidat
         active_scheme: rv.mode_badge,
         active_layout: rt.keyboard_layout().name.clone(),
         ai_suggestion: rv.ai_suggestion,
+        expanded: rv.expanded,
+        expanded_rows,
+        expanded_active_row: rv.expanded_active_row,
+        expanded_start_page: rv.expanded_start_page,
     }
 }
 

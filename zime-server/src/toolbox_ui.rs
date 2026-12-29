@@ -13,7 +13,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
@@ -43,21 +44,25 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT,
-    VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, LoadCursorW, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
-    GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WM_ACTIVATE, WM_CHAR, WM_CTLCOLOREDIT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN,
+    GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW,
+    WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
-use zime_runtime::toolbox::{builtin_symbol_categories, ClipboardKind, SymbolCategory, ToolboxTab};
+use zime_runtime::toolbox::{
+    builtin_symbol_categories, ClipboardKind, ClipboardSettings, ClipboardSortMode, SymbolCategory,
+    ToolboxTab,
+};
 use zime_runtime::{SharedRuntime, ToolboxSnapshot};
 
 use crate::candidate_ui::system_is_dark_mode;
@@ -76,11 +81,15 @@ const PHRASE_FOOTER_H: f32 = 24.0;
 #[derive(Debug, Clone)]
 enum TbHitKind {
     Close,
+    TogglePin,
     CalcKey(&'static str),
     CalcCopy,
     CalcCommit,
-    ClipCommitText(String),
-    ClipCommitImage(PathBuf),
+    ClipCommitText(u64, String),
+    ClipCommitImage(u64, PathBuf),
+    ClipPreviewImage(u64),
+    ClipToggleSettings,
+    ClipSortMode(ClipboardSortMode),
     ClipPin(u64),
     ClipDelete(u64),
     ClipClear,
@@ -195,6 +204,8 @@ struct CachedThumb {
 
 struct ToolboxInner {
     runtime: SharedRuntime,
+    settings_port: Arc<AtomicU16>,
+    data_dir_provider: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     renderer: D2dRenderer,
     visible: bool,
     tab: ToolboxTab,
@@ -205,6 +216,13 @@ struct ToolboxInner {
     calc_expr: String,
     calc_result: String,
     calc_is_err: bool,
+    clip_settings_open: bool,
+    clip_search_query: String,
+    clip_clear_confirm_until: Option<Instant>,
+    main_hwnd: HWND,
+    clip_overlay_hwnd: HWND,
+    clip_search_edit_hwnd: HWND,
+    clip_max_edit_hwnd: HWND,
     sym_cat_idx: usize,
     sym_cats: Vec<SymbolCategory>,
     scroll_y: f32,
@@ -218,12 +236,18 @@ struct ToolboxInner {
     phrase_sel_idx: usize,
     editor_overlay_hwnd: HWND,
     title_edit_hwnd: HWND,
+    trigger_edit_hwnd: HWND,
     content_edit_hwnd: HWND,
     edit_bg_brush: HBRUSH,
     edit_font: HFONT,
     label_font: HFONT,
     win_x: i32,
     win_y: i32,
+    user_moved: bool,
+    pinned: bool,
+    dragging: bool,
+    drag_offset_x: i32,
+    drag_offset_y: i32,
     opened_at: Instant,
     suppress_next_char: bool,
 }
@@ -234,7 +258,11 @@ pub struct ToolboxWindow {
 }
 
 impl ToolboxWindow {
-    pub fn new(runtime: SharedRuntime) -> Result<Box<Self>, String> {
+    pub fn new(
+        runtime: SharedRuntime,
+        settings_port: Arc<AtomicU16>,
+        data_dir_provider: Arc<dyn Fn() -> PathBuf + Send + Sync>,
+    ) -> Result<Box<Self>, String> {
         unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             let class_name = w!("ZimeMiniToolboxWindowClass");
@@ -256,6 +284,7 @@ impl ToolboxWindow {
                 .unwrap_or_else(|_| ToolboxSnapshot {
                     calc_history: Vec::new(),
                     clipboard: Vec::new(),
+                    clipboard_settings: ClipboardSettings::default(),
                     phrases: Vec::new(),
                     symbol_categories: builtin_symbol_categories(),
                 });
@@ -278,6 +307,8 @@ impl ToolboxWindow {
 
             let inner = Box::new(Mutex::new(ToolboxInner {
                 runtime,
+                settings_port,
+                data_dir_provider,
                 renderer,
                 visible: false,
                 tab: ToolboxTab::Calc,
@@ -288,6 +319,13 @@ impl ToolboxWindow {
                 calc_expr: String::new(),
                 calc_result: "0".to_string(),
                 calc_is_err: false,
+                clip_settings_open: false,
+                clip_search_query: String::new(),
+                clip_clear_confirm_until: None,
+                main_hwnd: hwnd,
+                clip_overlay_hwnd: HWND::default(),
+                clip_search_edit_hwnd: HWND::default(),
+                clip_max_edit_hwnd: HWND::default(),
                 sym_cat_idx: 0,
                 sym_cats: builtin_symbol_categories(),
                 scroll_y: 0.0,
@@ -301,12 +339,18 @@ impl ToolboxWindow {
                 phrase_sel_idx: 0,
                 editor_overlay_hwnd: HWND::default(),
                 title_edit_hwnd: HWND::default(),
+                trigger_edit_hwnd: HWND::default(),
                 content_edit_hwnd: HWND::default(),
                 edit_bg_brush: HBRUSH::default(),
                 edit_font: HFONT::default(),
                 label_font: HFONT::default(),
                 win_x: 0,
                 win_y: 0,
+                user_moved: false,
+                pinned: false,
+                dragging: false,
+                drag_offset_x: 0,
+                drag_offset_y: 0,
                 opened_at: Instant::now(),
                 suppress_next_char: false,
             }));
@@ -318,7 +362,7 @@ impl ToolboxWindow {
         }
     }
 
-    pub fn open(&self, tab: ToolboxTab, caret: [i32; 4]) {
+    pub fn open(&self, tab: ToolboxTab, caret: [i32; 4], pinned: bool) {
         let fg = capture_external_foreground(self.hwnd);
         let mut cursor = POINT::default();
         unsafe {
@@ -331,7 +375,8 @@ impl ToolboxWindow {
         };
 
         hide_phrase_editors(&self.inner);
-        {
+        hide_clip_overlay(&self.inner);
+        let max_items_str = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
@@ -341,8 +386,12 @@ impl ToolboxWindow {
             }
             g.anchor_x = ax;
             g.anchor_y = ay;
+            g.user_moved = false;
+            g.pinned = pinned;
             g.scroll_y = 0.0;
             g.hover_idx = None;
+            g.clip_clear_confirm_until = None;
+            g.clip_search_query.clear();
             g.phrase_editing = false;
             g.phrase_edit_id = None;
             g.phrase_sel_idx = 0;
@@ -353,17 +402,30 @@ impl ToolboxWindow {
             if let Ok(rt) = rt_arc.lock() {
                 g.snapshot = rt.toolbox_snapshot();
             };
-        }
+            g.snapshot.clipboard_settings.max_items.to_string()
+        };
         render_toolbox_window(self.hwnd, &self.inner);
+        if tab == ToolboxTab::Clipboard {
+            ensure_clip_overlay(self.hwnd, &self.inner);
+            let (s_hw, m_hw) = self
+                .inner
+                .lock()
+                .map(|g| (g.clip_search_edit_hwnd, g.clip_max_edit_hwnd))
+                .unwrap_or_default();
+            set_edit_string(s_hw, "");
+            set_edit_string(m_hw, &max_items_str);
+        }
         force_foreground_focus(self.hwnd);
     }
 
     #[allow(dead_code)]
     pub fn hide(&self) {
         hide_phrase_editors(&self.inner);
+        hide_clip_overlay(&self.inner);
         if let Ok(mut g) = self.inner.lock() {
             g.visible = false;
             g.phrase_editing = false;
+            g.clip_clear_confirm_until = None;
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -412,17 +474,475 @@ fn capture_external_foreground(self_hwnd: HWND) -> usize {
     }
 }
 
-fn is_owned_toolbox_hwnd(main_hwnd: HWND, overlay_hwnd: HWND, other: HWND) -> bool {
+fn fuzzy_match_clip(haystack: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let h = haystack.to_lowercase();
+    if h.contains(&q) {
+        return true;
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    if terms.len() > 1 && terms.iter().all(|t| h.contains(t)) {
+        return true;
+    }
+    let mut qi = q.chars().peekable();
+    for ch in h.chars() {
+        if qi.peek() == Some(&ch) {
+            qi.next();
+            if qi.peek().is_none() {
+                return true;
+            }
+        }
+    }
+    qi.peek().is_none()
+}
+
+fn is_owned_toolbox_hwnd(
+    main_hwnd: HWND,
+    editor_overlay: HWND,
+    clip_overlay: HWND,
+    other: HWND,
+) -> bool {
     if other.0.is_null() {
         return false;
     }
-    if other == main_hwnd || other == overlay_hwnd {
+    if other == main_hwnd || other == editor_overlay || other == clip_overlay {
         return true;
     }
-    if !overlay_hwnd.0.is_null() {
-        return unsafe { IsChild(overlay_hwnd, other).as_bool() };
+    if !editor_overlay.0.is_null() && unsafe { IsChild(editor_overlay, other).as_bool() } {
+        return true;
+    }
+    if !clip_overlay.0.is_null() && unsafe { IsChild(clip_overlay, other).as_bool() } {
+        return true;
     }
     false
+}
+
+const EM_SETCUEBANNER: u32 = 0x1501;
+const EN_CHANGE: u16 = 0x0300;
+const CLIP_SEARCH_BAR_H: f32 = 34.0;
+const CLIP_MAX_ROW_H: f32 = 30.0;
+
+fn set_edit_cue(hwnd: HWND, cue: &str) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let wide: Vec<u16> = cue.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(wide.as_ptr() as isize)),
+        );
+    }
+}
+
+fn ensure_clip_overlay(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
+    let dark = system_is_dark_mode();
+    let card_rgb = if dark { 0x0038_261Du32 } else { 0x00FD_FAF8u32 };
+
+    let (scale, win_x, win_y, settings_open, mut overlay, mut search_ed, mut max_ed, edit_font) = {
+        let Ok(mut g) = inner_mutex.lock() else {
+            return;
+        };
+        let scale = g.dpi_scale;
+        if g.edit_bg_brush.0.is_null() {
+            g.edit_bg_brush =
+                unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(card_rgb)) };
+        }
+        if g.edit_font.0.is_null() {
+            g.edit_font = unsafe {
+                CreateFontW(
+                    -((12.5 * scale).round() as i32),
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH.0 as u32,
+                    w!("Microsoft YaHei UI"),
+                )
+            };
+        }
+        if g.label_font.0.is_null() {
+            g.label_font = unsafe {
+                CreateFontW(
+                    -((11.0 * scale).round() as i32),
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH.0 as u32,
+                    w!("Microsoft YaHei UI"),
+                )
+            };
+        }
+        (
+            scale,
+            g.win_x,
+            g.win_y,
+            g.clip_settings_open,
+            g.clip_overlay_hwnd,
+            g.clip_search_edit_hwnd,
+            g.clip_max_edit_hwnd,
+            g.edit_font,
+        )
+    };
+
+    if overlay.0.is_null() {
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let cls = w!("ZimeClipOverlayClass");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(clip_overlay_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let created_ov = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                cls,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                Some(hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default();
+            if !created_ov.0.is_null() {
+                SetWindowLongPtrW(
+                    created_ov,
+                    GWLP_USERDATA,
+                    inner_mutex as *const Mutex<ToolboxInner> as isize,
+                );
+                let created_search = CreateWindowExW(
+                    Default::default(),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                            ES_AUTOHSCROLL as u32,
+                        ),
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(created_ov),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default();
+                let created_max = CreateWindowExW(
+                    Default::default(),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD
+                        | WS_TABSTOP
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                            (ES_AUTOHSCROLL | ES_NUMBER) as u32,
+                        ),
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(created_ov),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default();
+
+                overlay = created_ov;
+                search_ed = created_search;
+                max_ed = created_max;
+                if let Ok(mut g) = inner_mutex.lock() {
+                    g.clip_overlay_hwnd = overlay;
+                    g.clip_search_edit_hwnd = search_ed;
+                    g.clip_max_edit_hwnd = max_ed;
+                }
+            }
+        }
+    }
+    if overlay.0.is_null() {
+        return;
+    }
+
+    let (body_w, _) = tab_size(ToolboxTab::Clipboard);
+    let ov_x = win_x + ((SHADOW_PAD + 10.0) * scale).round() as i32;
+    let ov_y = win_y + ((SHADOW_PAD + HDR_H) * scale).round() as i32;
+    let ov_w = ((body_w - 20.0) * scale).round() as i32;
+    let ov_h_logical = if settings_open {
+        CLIP_SEARCH_BAR_H + CLIP_MAX_ROW_H
+    } else {
+        CLIP_SEARCH_BAR_H - 4.0
+    };
+    let ov_h = (ov_h_logical * scale).round() as i32;
+
+    let s_pad = (9.0 * scale).round() as i32;
+    let s_y = (6.0 * scale).round() as i32;
+    let s_h = (18.0 * scale).round() as i32;
+    let s_w = (ov_w - s_pad * 2).max(40);
+
+    let m_x = (92.0 * scale).round() as i32;
+    let m_y = ((CLIP_SEARCH_BAR_H + 5.0) * scale).round() as i32;
+    let m_w = (54.0 * scale).round() as i32;
+    let m_h = (19.0 * scale).round() as i32;
+
+    unsafe {
+        let _ = SendMessageW(search_ed, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
+        let _ = SendMessageW(max_ed, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
+        set_edit_cue(search_ed, "模糊搜索剪切板…");
+        let _ = SetWindowPos(
+            overlay,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+            ov_x,
+            ov_y,
+            ov_w,
+            ov_h,
+            SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(search_ed, None, s_pad, s_y, s_w, s_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(max_ed, None, m_x, m_y, m_w, m_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(overlay, SW_SHOW);
+        let _ = ShowWindow(search_ed, SW_SHOW);
+        let _ = ShowWindow(max_ed, if settings_open { SW_SHOW } else { SW_HIDE });
+        let _ = InvalidateRect(Some(overlay), None, true);
+    }
+}
+
+fn hide_clip_overlay(inner_mutex: &Mutex<ToolboxInner>) {
+    let (overlay, search_ed, max_ed) = match inner_mutex.lock() {
+        Ok(g) => (g.clip_overlay_hwnd, g.clip_search_edit_hwnd, g.clip_max_edit_hwnd),
+        Err(_) => return,
+    };
+    unsafe {
+        if !overlay.0.is_null() {
+            let _ = ShowWindow(overlay, SW_HIDE);
+        }
+        if !search_ed.0.is_null() {
+            let _ = ShowWindow(search_ed, SW_HIDE);
+        }
+        if !max_ed.0.is_null() {
+            let _ = ShowWindow(max_ed, SW_HIDE);
+        }
+    }
+}
+
+unsafe extern "system" fn clip_overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<ToolboxInner>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let mutex = &*ptr;
+
+    match msg {
+        WM_CTLCOLOREDIT => {
+            let dark = system_is_dark_mode();
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(if dark { 0x00F9_F5F1 } else { 0x002A_170F }),
+            );
+            SetBkColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(if dark { 0x0038_261D } else { 0x00FD_FAF8 }),
+            );
+            if let Ok(g) = mutex.lock() {
+                if !g.edit_bg_brush.0.is_null() {
+                    return LRESULT(g.edit_bg_brush.0 as isize);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let notif = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            if notif == EN_CHANGE {
+                let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
+                let (main_hwnd, search_ed, max_ed) = mutex
+                    .lock()
+                    .map(|g| (g.main_hwnd, g.clip_search_edit_hwnd, g.clip_max_edit_hwnd))
+                    .unwrap_or_default();
+                if ctrl == search_ed && !search_ed.0.is_null() {
+                    let q = get_edit_string(search_ed);
+                    if let Ok(mut g) = mutex.lock() {
+                        g.clip_search_query = q;
+                        g.scroll_y = 0.0;
+                    }
+                    if !main_hwnd.0.is_null() {
+                        render_toolbox_window(main_hwnd, mutex);
+                    }
+                } else if ctrl == max_ed && !max_ed.0.is_null() {
+                    let raw = get_edit_string(max_ed);
+                    if let Ok(n) = raw.trim().parse::<usize>() {
+                        if n >= 5 {
+                            let clamped = n.min(500);
+                            if let Ok(mut g) = mutex.lock() {
+                                let rt_arc = g.runtime.clone();
+                                if let Ok(mut rt) = rt_arc.lock() {
+                                    let mut s = rt.toolbox_clipboard_settings();
+                                    s.max_items = clamped;
+                                    rt.toolbox_set_clipboard_settings(s);
+                                    g.snapshot = rt.toolbox_snapshot();
+                                };
+                            }
+                            if !main_hwnd.0.is_null() {
+                                render_toolbox_window(main_hwnd, mutex);
+                            }
+                        }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let dark = system_is_dark_mode();
+            let (scale, settings_open, lbl_font) = mutex
+                .lock()
+                .map(|g| (g.dpi_scale, g.clip_settings_open, g.label_font))
+                .unwrap_or((1.0, false, HFONT::default()));
+
+            let bg_col = if dark { 0x0027_1A14u32 } else { 0x00FF_FFFFu32 };
+            let card_col = if dark { 0x0038_261Du32 } else { 0x00FD_FAF8u32 };
+            let border_col = if dark { 0x0056_4334u32 } else { 0x00E4_DCE2u32 };
+            let muted_col = if dark { 0x00B8_A394u32 } else { 0x008B_7464u32 };
+
+            let bg_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(bg_col));
+            FillRect(hdc, &rc, bg_brush);
+            let _ = DeleteObject(bg_brush.into());
+
+            let card_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(card_col));
+            let pen = CreatePen(PS_SOLID, 1, windows::Win32::Foundation::COLORREF(border_col));
+            let old_brush = SelectObject(hdc, card_brush.into());
+            let old_pen = SelectObject(hdc, pen.into());
+            let rad = (8.0 * scale).round() as i32;
+
+            // Search box rounded frame
+            let _ = RoundRect(hdc, 0, 0, rc.right, (28.0 * scale).round() as i32, rad, rad);
+
+            if settings_open {
+                let y0 = ((CLIP_SEARCH_BAR_H + 2.0) * scale).round() as i32;
+                let y1 = ((CLIP_SEARCH_BAR_H + 27.0) * scale).round() as i32;
+                let _ = RoundRect(
+                    hdc,
+                    (86.0 * scale).round() as i32,
+                    y0,
+                    (152.0 * scale).round() as i32,
+                    y1,
+                    rad,
+                    rad,
+                );
+            }
+
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            let _ = DeleteObject(pen.into());
+            let _ = DeleteObject(card_brush.into());
+
+            if settings_open {
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(muted_col));
+                let old_font = if !lbl_font.0.is_null() {
+                    Some(SelectObject(hdc, lbl_font.into()))
+                } else {
+                    None
+                };
+                let y0 = ((CLIP_SEARCH_BAR_H + 2.0) * scale).round() as i32;
+                let y1 = ((CLIP_SEARCH_BAR_H + 27.0) * scale).round() as i32;
+                let mut r_lbl = windows::Win32::Foundation::RECT {
+                    left: (4.0 * scale).round() as i32,
+                    top: y0,
+                    right: (82.0 * scale).round() as i32,
+                    bottom: y1,
+                };
+                let mut t_lbl: Vec<u16> = "最多保存(5-500):".encode_utf16().collect();
+                DrawTextW(hdc, &mut t_lbl, &mut r_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                let mut r_unit = windows::Win32::Foundation::RECT {
+                    left: (158.0 * scale).round() as i32,
+                    top: y0,
+                    right: rc.right,
+                    bottom: y1,
+                };
+                let mut t_unit: Vec<u16> = "条（可直接输入）".encode_utf16().collect();
+                DrawTextW(hdc, &mut t_unit, &mut r_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                if let Some(of) = old_font {
+                    SelectObject(hdc, of);
+                }
+            }
+
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE {
+                let other = HWND(lparam.0 as *mut core::ffi::c_void);
+                let (main_hwnd, ed_ov) = mutex
+                    .lock()
+                    .map(|g| (g.main_hwnd, g.editor_overlay_hwnd))
+                    .unwrap_or_default();
+                let stay_open = is_owned_toolbox_hwnd(main_hwnd, ed_ov, hwnd, other);
+                if !stay_open {
+                    let should_hide = mutex
+                        .lock()
+                        .map(|g| g.visible && !g.pinned && g.opened_at.elapsed() >= Duration::from_millis(200))
+                        .unwrap_or(false);
+                    if should_hide {
+                        hide_phrase_editors(mutex);
+                        hide_clip_overlay(mutex);
+                        if let Ok(mut g) = mutex.lock() {
+                            g.visible = false;
+                            g.phrase_editing = false;
+                            g.clip_clear_confirm_until = None;
+                        }
+                        if !main_hwnd.0.is_null() {
+                            let _ = ShowWindow(main_hwnd, SW_HIDE);
+                        }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 /// Non-layered popup overlay owning the Win32 `EDIT` controls for adding/editing Quick Phrases.
@@ -438,7 +958,7 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
     let card_rgb = if dark { 0x0038_261Du32 } else { 0x00FD_FAF8u32 };
 
     // Step 1: Snapshot geometry & existing HWNDs and update GDI brush/fonts under a brief lock.
-    let (scale, win_x, win_y, mut overlay, mut title_ed, mut content_ed, edit_font) = {
+    let (scale, win_x, win_y, mut overlay, mut title_ed, mut trigger_ed, mut content_ed, edit_font) = {
         let Ok(mut g) = inner_mutex.lock() else {
             return;
         };
@@ -502,6 +1022,7 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
             g.win_y,
             g.editor_overlay_hwnd,
             g.title_edit_hwnd,
+            g.trigger_edit_hwnd,
             g.content_edit_hwnd,
             g.edit_font,
         )
@@ -561,6 +1082,24 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                     None,
                 )
                 .unwrap_or_default();
+                let created_trigger = CreateWindowExW(
+                    Default::default(),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(created_overlay),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default();
                 let created_content = CreateWindowExW(
                     Default::default(),
                     w!("EDIT"),
@@ -585,10 +1124,12 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
 
                 overlay = created_overlay;
                 title_ed = created_title;
+                trigger_ed = created_trigger;
                 content_ed = created_content;
                 if let Ok(mut g) = inner_mutex.lock() {
                     g.editor_overlay_hwnd = overlay;
                     g.title_edit_hwnd = title_ed;
+                    g.trigger_edit_hwnd = trigger_ed;
                     g.content_edit_hwnd = content_ed;
                 }
             }
@@ -610,14 +1151,22 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
 
     let pad = (10.0 * scale).round() as i32;
     let ed_w = (ov_w - pad * 2).max(20);
-    let t_y = (28.0 * scale).round() as i32;
+    let t_y = (26.0 * scale).round() as i32;
     let t_h = (20.0 * scale).round() as i32;
-    let c_y = (94.0 * scale).round() as i32;
-    let c_h = (ov_h - c_y - (14.0 * scale).round() as i32).max(40);
+    let tr_y = (80.0 * scale).round() as i32;
+    let tr_h = (20.0 * scale).round() as i32;
+    let c_y = (134.0 * scale).round() as i32;
+    let c_h = (ov_h - c_y - (12.0 * scale).round() as i32).max(40);
 
     unsafe {
         let _ = SendMessageW(
             title_ed,
+            WM_SETFONT,
+            Some(WPARAM(edit_font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        let _ = SendMessageW(
+            trigger_ed,
             WM_SETFONT,
             Some(WPARAM(edit_font.0 as usize)),
             Some(LPARAM(1)),
@@ -638,9 +1187,11 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
             SWP_NOACTIVATE,
         );
         let _ = SetWindowPos(title_ed, None, pad, t_y, ed_w, t_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(trigger_ed, None, pad, tr_y, ed_w, tr_h, SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = SetWindowPos(content_ed, None, pad, c_y, ed_w, c_h, SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = ShowWindow(overlay, SW_SHOW);
         let _ = ShowWindow(title_ed, SW_SHOW);
+        let _ = ShowWindow(trigger_ed, SW_SHOW);
         let _ = ShowWindow(content_ed, SW_SHOW);
         let _ = InvalidateRect(Some(overlay), None, true);
         let _ = SetFocus(Some(content_ed));
@@ -648,8 +1199,13 @@ fn ensure_phrase_editors(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
 }
 
 fn hide_phrase_editors(inner_mutex: &Mutex<ToolboxInner>) {
-    let (overlay, title_ed, content_ed) = match inner_mutex.lock() {
-        Ok(g) => (g.editor_overlay_hwnd, g.title_edit_hwnd, g.content_edit_hwnd),
+    let (overlay, title_ed, trigger_ed, content_ed) = match inner_mutex.lock() {
+        Ok(g) => (
+            g.editor_overlay_hwnd,
+            g.title_edit_hwnd,
+            g.trigger_edit_hwnd,
+            g.content_edit_hwnd,
+        ),
         Err(_) => return,
     };
     unsafe {
@@ -658,6 +1214,9 @@ fn hide_phrase_editors(inner_mutex: &Mutex<ToolboxInner>) {
         }
         if !title_ed.0.is_null() {
             let _ = ShowWindow(title_ed, SW_HIDE);
+        }
+        if !trigger_ed.0.is_null() {
+            let _ = ShowWindow(trigger_ed, SW_HIDE);
         }
         if !content_ed.0.is_null() {
             let _ = ShowWindow(content_ed, SW_HIDE);
@@ -715,7 +1274,7 @@ unsafe extern "system" fn editor_overlay_wnd_proc(
             FillRect(hdc, &rc, bg_brush);
             let _ = DeleteObject(bg_brush.into());
 
-            // Draw rounded input frames around title and content EDIT controls.
+            // Draw rounded input frames around title, trigger, and content EDIT controls.
             let card_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(card_col));
             let pen = CreatePen(PS_SOLID, 1, windows::Win32::Foundation::COLORREF(border_col));
             let old_brush = SelectObject(hdc, card_brush.into());
@@ -725,18 +1284,27 @@ unsafe extern "system" fn editor_overlay_wnd_proc(
             let _ = RoundRect(
                 hdc,
                 0,
-                (22.0 * scale).round() as i32,
+                (20.0 * scale).round() as i32,
                 rc.right,
-                (54.0 * scale).round() as i32,
+                (50.0 * scale).round() as i32,
                 rad,
                 rad,
             );
             let _ = RoundRect(
                 hdc,
                 0,
-                (86.0 * scale).round() as i32,
+                (74.0 * scale).round() as i32,
                 rc.right,
-                rc.bottom - (6.0 * scale).round() as i32,
+                (104.0 * scale).round() as i32,
+                rad,
+                rad,
+            );
+            let _ = RoundRect(
+                hdc,
+                0,
+                (128.0 * scale).round() as i32,
+                rc.right,
+                rc.bottom - (4.0 * scale).round() as i32,
                 rad,
                 rad,
             );
@@ -758,16 +1326,25 @@ unsafe extern "system" fn editor_overlay_wnd_proc(
                 left: (2.0 * scale).round() as i32,
                 top: 0,
                 right: rc.right,
-                bottom: (20.0 * scale).round() as i32,
+                bottom: (18.0 * scale).round() as i32,
             };
             let mut t1: Vec<u16> = "标题（可选）".encode_utf16().collect();
             DrawTextW(hdc, &mut t1, &mut r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+            let mut r_tr = windows::Win32::Foundation::RECT {
+                left: (2.0 * scale).round() as i32,
+                top: (54.0 * scale).round() as i32,
+                right: rc.right,
+                bottom: (72.0 * scale).round() as i32,
+            };
+            let mut t_tr: Vec<u16> = "触发条件（可选，如 z 或 地址）".encode_utf16().collect();
+            DrawTextW(hdc, &mut t_tr, &mut r_tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
             let mut r2 = windows::Win32::Foundation::RECT {
                 left: (2.0 * scale).round() as i32,
-                top: (64.0 * scale).round() as i32,
+                top: (108.0 * scale).round() as i32,
                 right: rc.right,
-                bottom: (84.0 * scale).round() as i32,
+                bottom: (126.0 * scale).round() as i32,
             };
             let mut t2: Vec<u16> = "内容（支持中文输入法）".encode_utf16().collect();
             DrawTextW(hdc, &mut t2, &mut r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -786,17 +1363,20 @@ unsafe extern "system" fn editor_overlay_wnd_proc(
                     windows::Win32::UI::WindowsAndMessaging::GW_OWNER,
                 )
                 .unwrap_or_default();
-                let stay_open = is_owned_toolbox_hwnd(owner, hwnd, other);
+                let clip_ov = mutex.lock().map(|g| g.clip_overlay_hwnd).unwrap_or_default();
+                let stay_open = is_owned_toolbox_hwnd(owner, hwnd, clip_ov, other);
                 if !stay_open {
                     let should_hide = mutex
                         .lock()
-                        .map(|g| g.visible && g.opened_at.elapsed() >= Duration::from_millis(200))
+                        .map(|g| g.visible && !g.pinned && g.opened_at.elapsed() >= Duration::from_millis(200))
                         .unwrap_or(false);
                     if should_hide {
                         hide_phrase_editors(mutex);
+                        hide_clip_overlay(mutex);
                         if let Ok(mut g) = mutex.lock() {
                             g.visible = false;
                             g.phrase_editing = false;
+                            g.clip_clear_confirm_until = None;
                         }
                         if !owner.0.is_null() {
                             let _ = ShowWindow(owner, SW_HIDE);
@@ -842,21 +1422,29 @@ fn commit_and_hide(
     text: String,
     clear_calc: bool,
 ) {
-    hide_phrase_editors(inner_mutex);
-    let target = if let Ok(mut g) = inner_mutex.lock() {
-        g.visible = false;
-        g.phrase_editing = false;
+    let (target, pinned) = if let Ok(mut g) = inner_mutex.lock() {
+        let pinned = g.pinned;
+        if !pinned {
+            g.visible = false;
+            g.phrase_editing = false;
+        }
         if clear_calc {
             g.calc_expr.clear();
             g.calc_result = "0".to_string();
             g.calc_is_err = false;
         }
-        g.target_hwnd
+        (g.target_hwnd, pinned)
     } else {
-        0
+        (0, false)
     };
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+    if !pinned {
+        hide_phrase_editors(inner_mutex);
+        hide_clip_overlay(inner_mutex);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    } else if clear_calc {
+        render_toolbox_window(hwnd, inner_mutex);
     }
     if text.is_empty() {
         return;
@@ -881,15 +1469,21 @@ fn commit_and_hide(
 }
 
 fn paste_image_and_hide(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>, png_path: PathBuf) {
-    hide_phrase_editors(inner_mutex);
-    let target = if let Ok(mut g) = inner_mutex.lock() {
-        g.visible = false;
-        g.target_hwnd
+    let (target, pinned) = if let Ok(mut g) = inner_mutex.lock() {
+        let pinned = g.pinned;
+        if !pinned {
+            g.visible = false;
+        }
+        (g.target_hwnd, pinned)
     } else {
-        0
+        (0, false)
     };
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+    if !pinned {
+        hide_phrase_editors(inner_mutex);
+        hide_clip_overlay(inner_mutex);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
     std::thread::spawn(move || {
         if crate::clipboard_watch::set_clipboard_image_from_png(&png_path).is_err() {
@@ -1131,12 +1725,21 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
     let total_w = body_w + SHADOW_PAD * 2.0;
     let total_h = body_h + SHADOW_PAD * 2.0;
 
-    let anchor_pt = POINT {
-        x: g.anchor_x,
-        y: g.anchor_y,
+    let probe_pt = if g.user_moved {
+        let est_w = (total_w * g.dpi_scale).ceil() as i32;
+        let est_h = (total_h * g.dpi_scale).ceil() as i32;
+        POINT {
+            x: g.win_x + est_w / 2,
+            y: g.win_y + est_h / 2,
+        }
+    } else {
+        POINT {
+            x: g.anchor_x,
+            y: g.anchor_y,
+        }
     };
     let (work, scale) = unsafe {
-        let hmon = MonitorFromPoint(anchor_pt, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromPoint(probe_pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -1155,8 +1758,12 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
 
     let px_w = (total_w * scale).ceil() as i32;
     let px_h = (total_h * scale).ceil() as i32;
-    let mut win_x = g.anchor_x - (SHADOW_PAD * scale) as i32;
-    let mut win_y = g.anchor_y - (SHADOW_PAD * scale) as i32;
+    let pad_px = (SHADOW_PAD * scale) as i32;
+    let (mut win_x, mut win_y) = if g.user_moved {
+        (g.win_x, g.win_y)
+    } else {
+        (g.anchor_x - pad_px, g.anchor_y - pad_px)
+    };
     if win_x + px_w > work.right {
         win_x = work.right - px_w;
     }
@@ -1164,13 +1771,19 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
         win_x = work.left;
     }
     if win_y + px_h > work.bottom {
-        win_y = (g.anchor_y - px_h).max(work.top);
+        win_y = if g.user_moved {
+            (work.bottom - px_h).max(work.top)
+        } else {
+            (g.anchor_y - px_h).min(work.bottom - px_h).max(work.top)
+        };
     }
     if win_y < work.top {
         win_y = work.top;
     }
     g.win_x = win_x;
     g.win_y = win_y;
+    g.anchor_x = win_x + pad_px;
+    g.anchor_y = win_y + pad_px;
 
     // Preload clipboard image thumbnails before entering D2D closure.
     let img_dir = {
@@ -1213,10 +1826,26 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
     let calc_result = g.calc_result.clone();
     let calc_is_err = g.calc_is_err;
     let hover_idx = g.hover_idx;
+    let pinned = g.pinned;
     let scroll_y = g.scroll_y;
     let sym_cat_idx = g.sym_cat_idx;
     let sym_cats = g.sym_cats.clone();
-    let clipboard = g.snapshot.clipboard.clone();
+    let clipboard_all = g.snapshot.clipboard.clone();
+    let clip_search_query = g.clip_search_query.clone();
+    let clip_clear_confirm = g
+        .clip_clear_confirm_until
+        .map(|t| t > Instant::now())
+        .unwrap_or(false);
+    let clipboard: Vec<_> = if clip_search_query.trim().is_empty() {
+        clipboard_all
+    } else {
+        clipboard_all
+            .into_iter()
+            .filter(|it| fuzzy_match_clip(&it.text, &clip_search_query))
+            .collect()
+    };
+    let clip_settings = g.snapshot.clipboard_settings.clone();
+    let clip_settings_open = g.clip_settings_open;
     let phrases = g.snapshot.phrases.clone();
     let phrase_editing = g.phrase_editing;
     let phrase_edit_id = g.phrase_edit_id;
@@ -1282,6 +1911,35 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
             }
             if let Some(f) = &close_fmt {
                 draw_txt(ctx, f, "×", cx, cy, 22.0, 22.0, pal.muted);
+            }
+
+            // Pin button (keeps toolbox open across blur & commits; auto-enabled when opened from Settings)
+            let pin_x = cx - 26.0;
+            let pin_idx = new_hits.len();
+            new_hits.push(TbHit {
+                x: pin_x,
+                y: cy,
+                w: 22.0,
+                h: 22.0,
+                kind: TbHitKind::TogglePin,
+            });
+            if pinned {
+                fill_rrect(ctx, pin_x, cy, 22.0, 22.0, 6.0, pal.accent_soft);
+                stroke_rrect(ctx, pin_x, cy, 22.0, 22.0, 6.0, pal.accent, 0.9);
+            } else if hover_idx == Some(pin_idx) {
+                fill_rrect(ctx, pin_x, cy, 22.0, 22.0, 6.0, pal.hover);
+            }
+            if let Some(f) = &small_fmt {
+                draw_txt(
+                    ctx,
+                    f,
+                    "📌",
+                    pin_x,
+                    cy,
+                    22.0,
+                    22.0,
+                    if pinned { pal.accent } else { pal.muted },
+                );
             }
 
             match tab {
@@ -1432,26 +2090,116 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                     }
                 }
                 ToolboxTab::Clipboard => {
-                    let clr_x = cx - 44.0;
+                    let clr_w = if clip_clear_confirm { 48.0 } else { 38.0 };
+                    let clr_x = pin_x - clr_w - 6.0;
                     let clr_idx = new_hits.len();
                     new_hits.push(TbHit {
                         x: clr_x,
                         y: cy,
-                        w: 38.0,
+                        w: clr_w,
                         h: 22.0,
                         kind: TbHitKind::ClipClear,
                     });
-                    if hover_idx == Some(clr_idx) {
-                        fill_rrect(ctx, clr_x, cy, 38.0, 22.0, 6.0, pal.hover);
+                    if clip_clear_confirm {
+                        fill_rrect(ctx, clr_x, cy, clr_w, 22.0, 6.0, pal.danger_soft);
+                        stroke_rrect(ctx, clr_x, cy, clr_w, 22.0, 6.0, pal.danger, 0.9);
+                    } else if hover_idx == Some(clr_idx) {
+                        fill_rrect(ctx, clr_x, cy, clr_w, 22.0, 6.0, pal.hover);
                     }
                     if let Some(f) = &small_fmt {
-                        draw_txt(ctx, f, "清空", clr_x, cy, 38.0, 22.0, pal.muted);
+                        draw_txt(
+                            ctx,
+                            f,
+                            if clip_clear_confirm { "确认?" } else { "清空" },
+                            clr_x,
+                            cy,
+                            clr_w,
+                            22.0,
+                            if clip_clear_confirm { pal.danger } else { pal.muted },
+                        );
+                    }
+
+                    let set_x = clr_x - 28.0;
+                    let set_idx = new_hits.len();
+                    new_hits.push(TbHit {
+                        x: set_x,
+                        y: cy,
+                        w: 24.0,
+                        h: 22.0,
+                        kind: TbHitKind::ClipToggleSettings,
+                    });
+                    if clip_settings_open || hover_idx == Some(set_idx) {
+                        fill_rrect(
+                            ctx,
+                            set_x,
+                            cy,
+                            24.0,
+                            22.0,
+                            6.0,
+                            if clip_settings_open { pal.accent_soft } else { pal.hover },
+                        );
+                    }
+                    if let Some(f) = &small_fmt {
+                        draw_txt(
+                            ctx,
+                            f,
+                            "⚙",
+                            set_x,
+                            cy,
+                            24.0,
+                            22.0,
+                            if clip_settings_open { pal.accent } else { pal.muted },
+                        );
                     }
 
                     let list_x = ox + 10.0;
-                    let list_y = oy + hdr_h;
                     let list_w = body_w - 20.0;
-                    let list_h = body_h - hdr_h - 10.0;
+                    // Reserve top strip for the non-layered `clip_overlay_hwnd` (search box + optional max_items row).
+                    let mut list_y = oy + hdr_h + CLIP_SEARCH_BAR_H;
+
+                    if clip_settings_open {
+                        list_y += CLIP_MAX_ROW_H;
+                        let bar_h = 32.0;
+                        fill_rrect(ctx, list_x, list_y, list_w, bar_h, 9.0, pal.card);
+                        stroke_rrect(ctx, list_x, list_y, list_w, bar_h, 9.0, pal.border, 0.8);
+
+                        if let Some(f) = make_fmt(dw, 11.0, false, false, DWRITE_TEXT_ALIGNMENT_LEADING, false) {
+                            draw_txt(ctx, &f, "排序方式:", list_x + 10.0, list_y + 5.0, 56.0, 22.0, pal.muted);
+                        }
+                        let modes = [
+                            ClipboardSortMode::Time,
+                            ClipboardSortMode::Frequency,
+                            ClipboardSortMode::Auto,
+                        ];
+                        for (mi, m) in modes.iter().enumerate() {
+                            let mx_b = list_x + 70.0 + mi as f32 * 56.0;
+                            let my_b = list_y + 5.0;
+                            let m_idx = new_hits.len();
+                            new_hits.push(TbHit {
+                                x: mx_b,
+                                y: my_b,
+                                w: 50.0,
+                                h: 22.0,
+                                kind: TbHitKind::ClipSortMode(*m),
+                            });
+                            let active = clip_settings.sort_mode == *m;
+                            fill_rrect(
+                                ctx,
+                                mx_b,
+                                my_b,
+                                50.0,
+                                22.0,
+                                6.0,
+                                if active { pal.accent } else if hover_idx == Some(m_idx) { pal.hover } else { pal.subtle },
+                            );
+                            if let Some(f) = &small_fmt {
+                                draw_txt(ctx, f, m.label(), mx_b, my_b, 50.0, 22.0, if active { pal.white } else { pal.muted });
+                            }
+                        }
+                        list_y += bar_h + 8.0;
+                    }
+
+                    let list_h = body_h - (list_y - oy) - 10.0;
 
                     if clipboard.is_empty() {
                         if let Some(f) = make_fmt(dw, 12.5, false, false, DWRITE_TEXT_ALIGNMENT_CENTER, false) {
@@ -1493,24 +2241,43 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                                 continue;
                             }
                             let is_img = item.kind == ClipboardKind::Image;
-                            let commit_kind = if is_img {
+                            let h_idx = new_hits.len();
+                            let mut thumb_hit_idx: Option<usize> = None;
+                            if is_img {
                                 let p = item
                                     .image_file
                                     .as_deref()
                                     .map(|f| img_dir.join(f))
                                     .unwrap_or_default();
-                                TbHitKind::ClipCommitImage(p)
+                                let tx = list_x + 8.0;
+                                let ty = ry + 9.0;
+                                // Clicking the text area pastes the image.
+                                new_hits.push(TbHit {
+                                    x: list_x,
+                                    y: ry,
+                                    w: list_w - 54.0,
+                                    h: row_h,
+                                    kind: TbHitKind::ClipCommitImage(item.id, p),
+                                });
+                                // Clicking the thumbnail opens the standalone preview & editor page.
+                                let t_idx = new_hits.len();
+                                new_hits.push(TbHit {
+                                    x: tx,
+                                    y: ty,
+                                    w: THUMB_W as f32,
+                                    h: THUMB_H as f32,
+                                    kind: TbHitKind::ClipPreviewImage(item.id),
+                                });
+                                thumb_hit_idx = Some(t_idx);
                             } else {
-                                TbHitKind::ClipCommitText(item.text.clone())
-                            };
-                            let h_idx = new_hits.len();
-                            new_hits.push(TbHit {
-                                x: list_x,
-                                y: ry,
-                                w: list_w - 54.0,
-                                h: row_h,
-                                kind: commit_kind,
-                            });
+                                new_hits.push(TbHit {
+                                    x: list_x,
+                                    y: ry,
+                                    w: list_w - 54.0,
+                                    h: row_h,
+                                    kind: TbHitKind::ClipCommitText(item.id, item.text.clone()),
+                                });
+                            }
                             let pin_x = list_x + list_w - 50.0;
                             let pin_idx = new_hits.len();
                             new_hits.push(TbHit {
@@ -1546,6 +2313,9 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                                 let tx = list_x + 8.0;
                                 let ty = ry + 9.0;
                                 fill_rrect(ctx, tx, ty, THUMB_W as f32, THUMB_H as f32, 6.0, pal.subtle);
+                                if hover_idx == thumb_hit_idx {
+                                    stroke_rrect(ctx, tx - 1.0, ty - 1.0, THUMB_W as f32 + 2.0, THUMB_H as f32 + 2.0, 6.5, pal.accent, 1.5);
+                                }
                                 if let Some(fname) = item.image_file.as_deref() {
                                     if let Some(th) = thumb_refs.get(fname) {
                                         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -1610,9 +2380,19 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                             }
                             if let Some(f) = &meta_fmt {
                                 let meta = if item.pinned {
-                                    if is_img { "已置顶 · 点击粘贴".to_string() } else { format!("已置顶 · {} 字", item.text.chars().count()) }
+                                    if is_img {
+                                        "已置顶 · 点图预览".to_string()
+                                    } else {
+                                        format!("已置顶 · {} 字", item.text.chars().count())
+                                    }
                                 } else if is_img {
-                                    "点击粘贴图片".to_string()
+                                    if item.use_count > 0 {
+                                        format!("点图预览 · 已用{}次", item.use_count)
+                                    } else {
+                                        "点图预览/编辑 · 点字粘贴".to_string()
+                                    }
+                                } else if item.use_count > 0 {
+                                    format!("{} 字 · 已用{}次", item.text.chars().count(), item.use_count)
                                 } else {
                                     format!("{} 字 · 点击上屏", item.text.chars().count())
                                 };
@@ -1714,7 +2494,7 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                         }
                     } else {
                         // Add button in header
-                        let add_x = cx - 50.0;
+                        let add_x = pin_x - 50.0;
                         let add_idx = new_hits.len();
                         new_hits.push(TbHit {
                             x: add_x,
@@ -1830,10 +2610,15 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
                                     if is_sel { 1.4 } else { 0.8 },
                                 );
                                 if let Some(f) = &t_fmt {
+                                    let title_disp = if p.trigger.trim().is_empty() {
+                                        truncate_line(&p.title, 16)
+                                    } else {
+                                        format!("{}  [{}]", truncate_line(&p.title, 11), p.trigger.trim())
+                                    };
                                     draw_txt(
                                         ctx,
                                         f,
-                                        &truncate_line(&p.title, 16),
+                                        &title_disp,
                                         list_x + 10.0,
                                         ry + 5.0,
                                         list_w - 64.0,
@@ -2009,6 +2794,47 @@ fn render_toolbox_window(hwnd: HWND, inner_mutex: &Mutex<ToolboxInner>) {
 
     g.hits = new_hits;
     g.max_scroll = new_max_scroll;
+
+    // Keep child overlay windows (clipboard search box / phrase editor) locked to `(win_x, win_y)`
+    // whenever `render_toolbox_window` adjusts or clamps the card position.
+    let clip_ov = if g.tab == ToolboxTab::Clipboard {
+        g.clip_overlay_hwnd
+    } else {
+        HWND::default()
+    };
+    let ed_ov = if g.phrase_editing {
+        g.editor_overlay_hwnd
+    } else {
+        HWND::default()
+    };
+    unsafe {
+        if !clip_ov.0.is_null() {
+            let cv_x = win_x + ((SHADOW_PAD + 10.0) * scale).round() as i32;
+            let cv_y = win_y + ((SHADOW_PAD + HDR_H) * scale).round() as i32;
+            let _ = SetWindowPos(
+                clip_ov,
+                None,
+                cv_x,
+                cv_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        if !ed_ov.0.is_null() {
+            let ov_x = win_x + ((SHADOW_PAD + 12.0) * scale).round() as i32;
+            let ov_y = win_y + ((SHADOW_PAD + 42.0) * scale).round() as i32;
+            let _ = SetWindowPos(
+                ed_ov,
+                None,
+                ov_x,
+                ov_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 fn vk_to_calc_token(vk: u16, shift: bool) -> Option<&'static str> {
@@ -2068,22 +2894,46 @@ unsafe extern "system" fn toolbox_wnd_proc(
             return LRESULT(0);
         }
         WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != WA_INACTIVE {
+                let prev = lparam.0;
+                if prev != 0 {
+                    if let Ok(mut g) = mutex.lock() {
+                        let prev_hw = HWND(prev as *mut core::ffi::c_void);
+                        if prev_hw != hwnd
+                            && prev_hw != g.clip_overlay_hwnd
+                            && prev_hw != g.editor_overlay_hwnd
+                        {
+                            g.target_hwnd = prev as usize;
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             if (wparam.0 & 0xFFFF) == WA_INACTIVE {
                 let other = HWND(lparam.0 as *mut core::ffi::c_void);
                 let stay_open = mutex
                     .lock()
-                    .map(|g| is_owned_toolbox_hwnd(hwnd, g.editor_overlay_hwnd, other))
+                    .map(|g| {
+                        is_owned_toolbox_hwnd(
+                            hwnd,
+                            g.editor_overlay_hwnd,
+                            g.clip_overlay_hwnd,
+                            other,
+                        )
+                    })
                     .unwrap_or(false);
                 if !stay_open {
                     let should_hide = mutex
                         .lock()
-                        .map(|g| g.visible && g.opened_at.elapsed() >= Duration::from_millis(200))
+                        .map(|g| g.visible && !g.pinned && g.opened_at.elapsed() >= Duration::from_millis(200))
                         .unwrap_or(false);
                     if should_hide {
                         hide_phrase_editors(mutex);
+                        hide_clip_overlay(mutex);
                         if let Ok(mut g) = mutex.lock() {
                             g.visible = false;
                             g.phrase_editing = false;
+                            g.clip_clear_confirm_until = None;
                         }
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
@@ -2092,6 +2942,40 @@ unsafe extern "system" fn toolbox_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            let drag_move = mutex.lock().ok().and_then(|mut g| {
+                if g.dragging {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let nx = pt.x - g.drag_offset_x;
+                    let ny = pt.y - g.drag_offset_y;
+                    let scale = g.dpi_scale;
+                    let pad_px = (SHADOW_PAD * scale) as i32;
+                    g.win_x = nx;
+                    g.win_y = ny;
+                    g.user_moved = true;
+                    g.anchor_x = nx + pad_px;
+                    g.anchor_y = ny + pad_px;
+                    let ov = if g.phrase_editing { g.editor_overlay_hwnd } else { HWND::default() };
+                    let clip_ov = if g.tab == ToolboxTab::Clipboard { g.clip_overlay_hwnd } else { HWND::default() };
+                    Some((nx, ny, ov, clip_ov, scale))
+                } else {
+                    None
+                }
+            });
+            if let Some((nx, ny, ov, clip_ov, scale)) = drag_move {
+                let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if !ov.0.is_null() {
+                    let ov_x = nx + ((SHADOW_PAD + 12.0) * scale).round() as i32;
+                    let ov_y = ny + ((SHADOW_PAD + 42.0) * scale).round() as i32;
+                    let _ = SetWindowPos(ov, None, ov_x, ov_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if !clip_ov.0.is_null() {
+                    let cv_x = nx + ((SHADOW_PAD + 10.0) * scale).round() as i32;
+                    let cv_y = ny + ((SHADOW_PAD + HDR_H) * scale).round() as i32;
+                    let _ = SetWindowPos(clip_ov, None, cv_x, cv_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                return LRESULT(0);
+            }
             let mx = (lparam.0 & 0xFFFF) as i16 as f32;
             let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut changed = false;
@@ -2106,6 +2990,20 @@ unsafe extern "system" fn toolbox_wnd_proc(
             }
             if changed {
                 render_toolbox_window(hwnd, mutex);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let was_dragging = mutex
+                .lock()
+                .map(|mut g| {
+                    let d = g.dragging;
+                    g.dragging = false;
+                    d
+                })
+                .unwrap_or(false);
+            if was_dragging && msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
             }
             return LRESULT(0);
         }
@@ -2142,16 +3040,33 @@ unsafe extern "system" fn toolbox_wnd_proc(
                 g.hits.iter().rev().find(|h| h.contains(dx, dy)).cloned()
             });
             let Some(hit) = hit else {
+                // Clicking any non-button area (header title bar / card background) starts dragging.
+                if let Ok(mut g) = mutex.lock() {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    g.dragging = true;
+                    g.drag_offset_x = pt.x - g.win_x;
+                    g.drag_offset_y = pt.y - g.win_y;
+                }
+                let _ = SetCapture(hwnd);
                 return LRESULT(0);
             };
             match hit.kind {
                 TbHitKind::Close => {
                     hide_phrase_editors(mutex);
+                    hide_clip_overlay(mutex);
                     if let Ok(mut g) = mutex.lock() {
                         g.visible = false;
                         g.phrase_editing = false;
+                        g.clip_clear_confirm_until = None;
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                TbHitKind::TogglePin => {
+                    if let Ok(mut g) = mutex.lock() {
+                        g.pinned = !g.pinned;
+                    }
+                    render_toolbox_window(hwnd, mutex);
                 }
                 TbHitKind::CalcKey(val) => {
                     if let Ok(mut g) = mutex.lock() {
@@ -2202,11 +3117,71 @@ unsafe extern "system" fn toolbox_wnd_proc(
                         commit_and_hide(hwnd, mutex, txt, true);
                     }
                 }
-                TbHitKind::ClipCommitText(txt) | TbHitKind::PhraseCommit(txt) | TbHitKind::SymbolCommit(txt) => {
+                TbHitKind::ClipCommitText(id, txt) => {
+                    if let Ok(g) = mutex.lock() {
+                        let rt_arc = g.runtime.clone();
+                        if let Ok(mut rt) = rt_arc.lock() {
+                            rt.toolbox_record_clipboard_use(id);
+                        };
+                    }
                     commit_and_hide(hwnd, mutex, txt, false);
                 }
-                TbHitKind::ClipCommitImage(png_path) => {
+                TbHitKind::PhraseCommit(txt) | TbHitKind::SymbolCommit(txt) => {
+                    commit_and_hide(hwnd, mutex, txt, false);
+                }
+                TbHitKind::ClipCommitImage(id, png_path) => {
+                    if let Ok(g) = mutex.lock() {
+                        let rt_arc = g.runtime.clone();
+                        if let Ok(mut rt) = rt_arc.lock() {
+                            rt.toolbox_record_clipboard_use(id);
+                        };
+                    }
                     paste_image_and_hide(hwnd, mutex, png_path);
+                }
+                TbHitKind::ClipPreviewImage(id) => {
+                    let info = mutex.lock().ok().map(|g| {
+                        (g.settings_port.load(Ordering::Relaxed), (g.data_dir_provider)())
+                    });
+                    if let Some((port, data_dir)) = info {
+                        if port != 0 {
+                            let url = format!("http://127.0.0.1:{}/toolbox/image?id={}", port, id);
+                            crate::win_settings::open_url_app_window(&url, 1080, 740, &data_dir);
+                        }
+                    }
+                }
+                TbHitKind::ClipToggleSettings => {
+                    let (open, max_str) = if let Ok(mut g) = mutex.lock() {
+                        g.clip_settings_open = !g.clip_settings_open;
+                        g.clip_clear_confirm_until = None;
+                        g.hover_idx = None;
+                        (
+                            g.clip_settings_open,
+                            g.snapshot.clipboard_settings.max_items.to_string(),
+                        )
+                    } else {
+                        (false, "50".to_string())
+                    };
+                    render_toolbox_window(hwnd, mutex);
+                    ensure_clip_overlay(hwnd, mutex);
+                    if open {
+                        let m_hw = mutex
+                            .lock()
+                            .map(|g| g.clip_max_edit_hwnd)
+                            .unwrap_or_default();
+                        set_edit_string(m_hw, &max_str);
+                    }
+                }
+                TbHitKind::ClipSortMode(mode) => {
+                    if let Ok(mut g) = mutex.lock() {
+                        let rt_arc = g.runtime.clone();
+                        if let Ok(mut rt) = rt_arc.lock() {
+                            let mut s = rt.toolbox_clipboard_settings();
+                            s.sort_mode = mode;
+                            rt.toolbox_set_clipboard_settings(s);
+                            g.snapshot = rt.toolbox_snapshot();
+                        };
+                    }
+                    render_toolbox_window(hwnd, mutex);
                 }
                 TbHitKind::ClipPin(id) => {
                     if let Ok(mut g) = mutex.lock() {
@@ -2230,12 +3205,22 @@ unsafe extern "system" fn toolbox_wnd_proc(
                 }
                 TbHitKind::ClipClear => {
                     if let Ok(mut g) = mutex.lock() {
-                        let rt_arc = g.runtime.clone();
-                        if let Ok(mut rt) = rt_arc.lock() {
-                            rt.toolbox_clear_clipboard(false);
-                            g.snapshot = rt.toolbox_snapshot();
-                        };
-                        g.scroll_y = 0.0;
+                        let confirmed = g
+                            .clip_clear_confirm_until
+                            .map(|t| t > Instant::now())
+                            .unwrap_or(false);
+                        if confirmed {
+                            let rt_arc = g.runtime.clone();
+                            if let Ok(mut rt) = rt_arc.lock() {
+                                rt.toolbox_clear_clipboard(false);
+                                g.snapshot = rt.toolbox_snapshot();
+                            };
+                            g.scroll_y = 0.0;
+                            g.clip_clear_confirm_until = None;
+                        } else {
+                            g.clip_clear_confirm_until =
+                                Some(Instant::now() + Duration::from_secs(3));
+                        }
                     }
                     render_toolbox_window(hwnd, mutex);
                 }
@@ -2247,11 +3232,12 @@ unsafe extern "system" fn toolbox_wnd_proc(
                     }
                     render_toolbox_window(hwnd, mutex);
                     ensure_phrase_editors(hwnd, mutex);
-                    let (t_hw, c_hw) = mutex
+                    let (t_hw, tr_hw, c_hw) = mutex
                         .lock()
-                        .map(|g| (g.title_edit_hwnd, g.content_edit_hwnd))
+                        .map(|g| (g.title_edit_hwnd, g.trigger_edit_hwnd, g.content_edit_hwnd))
                         .unwrap_or_default();
                     set_edit_string(t_hw, "");
+                    set_edit_string(tr_hw, "");
                     set_edit_string(c_hw, "");
                 }
                 TbHitKind::PhraseEdit(id) => {
@@ -2260,9 +3246,9 @@ unsafe extern "system" fn toolbox_wnd_proc(
                             .phrases
                             .iter()
                             .find(|p| p.id == id)
-                            .map(|p| (p.title.clone(), p.content.clone()))
+                            .map(|p| (p.title.clone(), p.trigger.clone(), p.content.clone()))
                     });
-                    if let Some((t, c)) = found {
+                    if let Some((t, tr, c)) = found {
                         if let Ok(mut g) = mutex.lock() {
                             g.phrase_editing = true;
                             g.phrase_edit_id = Some(id);
@@ -2270,11 +3256,12 @@ unsafe extern "system" fn toolbox_wnd_proc(
                         }
                         render_toolbox_window(hwnd, mutex);
                         ensure_phrase_editors(hwnd, mutex);
-                        let (t_hw, c_hw) = mutex
+                        let (t_hw, tr_hw, c_hw) = mutex
                             .lock()
-                            .map(|g| (g.title_edit_hwnd, g.content_edit_hwnd))
+                            .map(|g| (g.title_edit_hwnd, g.trigger_edit_hwnd, g.content_edit_hwnd))
                             .unwrap_or_default();
                         set_edit_string(t_hw, &t);
+                        set_edit_string(tr_hw, &tr);
                         set_edit_string(c_hw, &c);
                     }
                 }
@@ -2289,10 +3276,11 @@ unsafe extern "system" fn toolbox_wnd_proc(
                     force_foreground_focus(hwnd);
                 }
                 TbHitKind::PhraseSave => {
-                    let (id, t_hw, c_hw, rt_arc) = if let Ok(g) = mutex.lock() {
+                    let (id, t_hw, tr_hw, c_hw, rt_arc) = if let Ok(g) = mutex.lock() {
                         (
                             g.phrase_edit_id,
                             g.title_edit_hwnd,
+                            g.trigger_edit_hwnd,
                             g.content_edit_hwnd,
                             g.runtime.clone(),
                         )
@@ -2300,10 +3288,11 @@ unsafe extern "system" fn toolbox_wnd_proc(
                         return LRESULT(0);
                     };
                     let title = get_edit_string(t_hw);
+                    let trigger = get_edit_string(tr_hw);
                     let content = get_edit_string(c_hw);
                     if !content.trim().is_empty() {
                         let snap = if let Ok(mut rt) = rt_arc.lock() {
-                            let _ = rt.toolbox_upsert_phrase(id, &title, &content, "");
+                            let _ = rt.toolbox_upsert_phrase(id, &title, &content, "", &trigger);
                             Some(rt.toolbox_snapshot())
                         } else {
                             None
@@ -2348,6 +3337,7 @@ unsafe extern "system" fn toolbox_wnd_proc(
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 hide_phrase_editors(mutex);
+                hide_clip_overlay(mutex);
                 let mut hide_main = false;
                 if let Ok(mut g) = mutex.lock() {
                     if g.phrase_editing {
@@ -2355,6 +3345,7 @@ unsafe extern "system" fn toolbox_wnd_proc(
                         g.phrase_edit_id = None;
                     } else {
                         g.visible = false;
+                        g.clip_clear_confirm_until = None;
                         hide_main = true;
                     }
                 }

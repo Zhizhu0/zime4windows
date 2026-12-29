@@ -597,9 +597,14 @@ STDMETHODIMP ZimeTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWO
 }
 
 STDMETHODIMP ZimeTextService::Deactivate() {
+    HideOverlayWindow();
+    ServerReply focusOutRep;
     if (m_hasServerFocus) {
         m_hasServerFocus = false;
-        m_pipe.SendFocusOut(m_sessionId);
+        focusOutRep = m_pipe.SendFocusOut(m_sessionId);
+    }
+    if (m_composition && m_activeContext) {
+        FinalizeInterruptedComposition(m_activeContext, focusOutRep);
     }
     m_pipe.Disconnect();
 
@@ -901,25 +906,41 @@ void ZimeTextService::EnsureServerFocus() {
     NotifyFocusIn();
 }
 
+void ZimeTextService::FinalizeInterruptedComposition(ITfContext* ctx, const ServerReply& rep) {
+    if (!m_composition || !ctx) return;
+    ITfEditSession* sess = nullptr;
+    if (rep.ok && rep.commit.has_value() && !rep.commit->empty()) {
+        sess = new (std::nothrow) CommitEditSession(this, ctx, *rep.commit);
+    } else {
+        sess = new (std::nothrow) CancelEditSession(this, ctx);
+    }
+    if (!sess) return;
+    HRESULT hrSess = S_OK;
+    // Prefer synchronous execution so the preedit is cleared/committed BEFORE focus leaves or
+    // the host tears down the document; fall back to async only if the store forbids sync locks.
+    HRESULT hr = ctx->RequestEditSession(m_clientId, sess, TF_ES_SYNC | TF_ES_READWRITE, &hrSess);
+    if (hr == TF_E_SYNCHRONOUS) {
+        ctx->RequestEditSession(m_clientId, sess, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSess);
+    }
+    sess->Release();
+}
+
 void ZimeTextService::HandleContextDisabled(bool markLangBarDisabled) {
     m_modAloneVk = 0;
     m_comboEatenInTest = false;
     CancelBootBuffer();
+    HideOverlayWindow();
+    ServerReply focusOutRep;
+    if (m_hasServerFocus) {
+        m_hasServerFocus = false;
+        focusOutRep = m_pipe.SendFocusOut(m_sessionId);
+    }
     if (m_composition && m_activeContext) {
-        auto* sess = new (std::nothrow) CancelEditSession(this, m_activeContext);
-        if (sess) {
-            HRESULT hrSess = S_OK;
-            m_activeContext->RequestEditSession(m_clientId, sess, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSess);
-            sess->Release();
-        }
+        FinalizeInterruptedComposition(m_activeContext, focusOutRep);
     }
     if (m_activeContext) {
         m_activeContext->Release();
         m_activeContext = nullptr;
-    }
-    if (m_hasServerFocus) {
-        m_hasServerFocus = false;
-        m_pipe.SendFocusOut(m_sessionId);
     }
     SyncDisabledState(markLangBarDisabled);
 }
@@ -992,15 +1013,188 @@ void ZimeTextService::CreateSyncWindow() {
     if (m_syncHwnd) {
         // Allow zime-server.exe (medium integrity) to notify even AppContainer/UWP TSF hosts
         ChangeWindowMessageFilterEx(m_syncHwnd, WM_ZIME_SYNC, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(m_syncHwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     }
 }
 
 void ZimeTextService::DestroySyncWindow() {
     CancelBootBuffer();
+    DestroyOverlayWindow();
     if (m_syncHwnd) {
         DestroyWindow(m_syncHwnd);
         m_syncHwnd = nullptr;
     }
+}
+
+namespace {
+constexpr ULONG_PTR kZimeOverlayMagic = 0x5A494D45; // "ZIME"
+constexpr wchar_t kOverlayWndClass[] = L"ZimeTsfOverlayClass";
+
+struct ZimeOverlayHeader {
+    uint32_t visible;
+    int32_t win_x;
+    int32_t win_y;
+    uint32_t px_w;
+    uint32_t px_h;
+};
+
+DWORD QueryWindowBandTsf(HWND hwnd) {
+    if (!hwnd) return 1;
+    using GetWindowBandFn = BOOL(WINAPI*)(HWND, DWORD*);
+    static GetWindowBandFn fn = reinterpret_cast<GetWindowBandFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowBand"));
+    if (!fn) return 1;
+    DWORD band = 1;
+    return fn(hwnd, &band) ? band : 1;
+}
+
+HWND CreateWindowInBandTsf(
+    DWORD exStyle,
+    LPCWSTR className,
+    LPCWSTR windowName,
+    DWORD style,
+    int x, int y, int w, int h,
+    HWND parent,
+    HMENU menu,
+    HINSTANCE hInst,
+    LPVOID param,
+    DWORD band)
+{
+    using CreateWindowInBandFn = HWND(WINAPI*)(
+        DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID, DWORD);
+    static CreateWindowInBandFn fn = reinterpret_cast<CreateWindowInBandFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "CreateWindowInBand"));
+    if (fn && band > 1) {
+        HWND hwnd = fn(exStyle, className, windowName, style, x, y, w, h, parent, menu, hInst, param, band);
+        if (hwnd) return hwnd;
+        if (parent) {
+            hwnd = fn(exStyle, className, windowName, style, x, y, w, h, nullptr, menu, hInst, param, band);
+            if (hwnd) return hwnd;
+        }
+    }
+    return CreateWindowExW(exStyle, className, windowName, style, x, y, w, h, parent, menu, hInst, param);
+}
+} // namespace
+
+LRESULT CALLBACK ZimeTextService::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATE;
+    }
+    if (msg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ZimeTextService::HideOverlayWindow() {
+    if (m_overlayHwnd && IsWindow(m_overlayHwnd)) {
+        ShowWindow(m_overlayHwnd, SW_HIDE);
+    }
+}
+
+void ZimeTextService::DestroyOverlayWindow() {
+    if (m_overlayHwnd) {
+        if (IsWindow(m_overlayHwnd)) {
+            DestroyWindow(m_overlayHwnd);
+        }
+        m_overlayHwnd = nullptr;
+    }
+    m_overlayBand = 0;
+    m_overlayOwner = nullptr;
+}
+
+BOOL ZimeTextService::OnOverlayCopyData(const COPYDATASTRUCT* cds) {
+    if (!cds || cds->dwData != kZimeOverlayMagic || cds->cbData < sizeof(ZimeOverlayHeader) || !cds->lpData) {
+        return FALSE;
+    }
+    ZimeOverlayHeader hdr{};
+    memcpy(&hdr, cds->lpData, sizeof(ZimeOverlayHeader));
+    if (!hdr.visible) {
+        HideOverlayWindow();
+        return TRUE;
+    }
+    if (hdr.px_w == 0 || hdr.px_h == 0 || hdr.px_w > 4096 || hdr.px_h > 4096) {
+        return FALSE;
+    }
+    const size_t pixelBytes = static_cast<size_t>(hdr.px_w) * static_cast<size_t>(hdr.px_h) * 4;
+    if (cds->cbData < sizeof(ZimeOverlayHeader) + pixelBytes) {
+        return FALSE;
+    }
+
+    HWND fg = GetForegroundWindow();
+    DWORD fgBand = QueryWindowBandTsf(fg);
+    DWORD fgPid = 0;
+    if (fg) {
+        GetWindowThreadProcessId(fg, &fgPid);
+    }
+    HWND owner = (fg && fgPid == GetCurrentProcessId()) ? fg : nullptr;
+
+    if (!m_overlayHwnd || !IsWindow(m_overlayHwnd) || m_overlayBand != fgBand || m_overlayOwner != owner) {
+        DestroyOverlayWindow();
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = OverlayWndProc;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = kOverlayWndClass;
+        RegisterClassExW(&wc);
+
+        m_overlayHwnd = CreateWindowInBandTsf(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kOverlayWndClass,
+            L"ZIME Candidate Overlay",
+            WS_POPUP,
+            0, 0, 1, 1,
+            owner,
+            nullptr,
+            g_hInst,
+            nullptr,
+            fgBand);
+        if (!m_overlayHwnd) {
+            return FALSE;
+        }
+        m_overlayBand = fgBand;
+        m_overlayOwner = owner;
+    }
+
+    HDC hdcMem = CreateCompatibleDC(nullptr);
+    if (!hdcMem) return FALSE;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(hdr.px_w);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(hdr.px_h);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hbm || !bits) {
+        if (hbm) DeleteObject(hbm);
+        DeleteDC(hdcMem);
+        return FALSE;
+    }
+    const uint8_t* srcPixels = reinterpret_cast<const uint8_t*>(cds->lpData) + sizeof(ZimeOverlayHeader);
+    memcpy(bits, srcPixels, pixelBytes);
+
+    HGDIOBJ oldObj = SelectObject(hdcMem, hbm);
+    POINT dstPt{ hdr.win_x, hdr.win_y };
+    POINT srcPt{ 0, 0 };
+    SIZE sz{ static_cast<LONG>(hdr.px_w), static_cast<LONG>(hdr.px_h) };
+    BLENDFUNCTION blend{};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    UpdateLayeredWindow(m_overlayHwnd, nullptr, &dstPt, &sz, hdcMem, &srcPt, 0, &blend, ULW_ALPHA);
+    SetWindowPos(m_overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    ShowWindow(m_overlayHwnd, SW_SHOWNOACTIVATE);
+
+    SelectObject(hdcMem, oldObj);
+    DeleteObject(hbm);
+    DeleteDC(hdcMem);
+    return TRUE;
 }
 
 LRESULT CALLBACK ZimeTextService::SyncWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1008,6 +1202,13 @@ LRESULT CALLBACK ZimeTextService::SyncWndProc(HWND hwnd, UINT msg, WPARAM wp, LP
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
         return TRUE;
+    }
+    if (msg == WM_COPYDATA) {
+        auto* self = reinterpret_cast<ZimeTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self) {
+            return self->OnOverlayCopyData(reinterpret_cast<const COPYDATASTRUCT*>(lp));
+        }
+        return FALSE;
     }
     if (msg == WM_ZIME_SYNC) {
         auto* self = reinterpret_cast<ZimeTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1200,6 +1401,13 @@ STDMETHODIMP ZimeTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentM
     if (docDisabled || !IsKeyboardOpen()) {
         HandleContextDisabled(docDisabled);
         return S_OK;
+    }
+    if (m_composition && m_activeContext) {
+        ServerReply switchRep;
+        if (m_hasServerFocus) {
+            switchRep = m_pipe.SendReset(m_sessionId);
+        }
+        FinalizeInterruptedComposition(m_activeContext, switchRep);
     }
     if (m_activeContext) {
         m_activeContext->Release();
@@ -1566,10 +1774,41 @@ void ZimeTextService::ApplyServerReply(ITfContext* pic, const ServerReply& reply
     }
 }
 
-STDMETHODIMP ZimeTextService::OnCompositionTerminated(TfEditCookie /*ecWrite*/, ITfComposition* /*pComposition*/) {
+STDMETHODIMP ZimeTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) {
     CancelBootBuffer();
+    HideOverlayWindow();
+    ServerReply rep = m_pipe.SendReset(m_sessionId);
+    const bool keepRaw = rep.ok && rep.commit.has_value() && !rep.commit->empty();
+    if (pComposition) {
+        ITfRange* range = nullptr;
+        if (SUCCEEDED(pComposition->GetRange(&range)) && range) {
+            ITfContext* ctx = nullptr;
+            if (FAILED(range->GetContext(&ctx)) || !ctx) {
+                ctx = m_activeContext;
+                if (ctx) ctx->AddRef();
+            }
+            if (ctx) {
+                ClearDisplayAttr(ctx, ecWrite, range);
+            }
+            HRESULT hrSet = E_FAIL;
+            if (keepRaw) {
+                hrSet = range->SetText(ecWrite, 0, rep.commit->c_str(), static_cast<LONG>(rep.commit->size()));
+            } else {
+                hrSet = range->SetText(ecWrite, 0, L"", 0);
+            }
+            if (SUCCEEDED(hrSet) && ctx) {
+                range->Collapse(ecWrite, keepRaw ? TF_ANCHOR_END : TF_ANCHOR_START);
+                TF_SELECTION sel{};
+                sel.range = range;
+                sel.style.ase = TF_AE_NONE;
+                sel.style.fInterimChar = FALSE;
+                ctx->SetSelection(ecWrite, 1, &sel);
+            }
+            if (ctx) ctx->Release();
+            range->Release();
+        }
+    }
     SetComposition(nullptr);
-    m_pipe.SendReset(m_sessionId);
     return S_OK;
 }
 

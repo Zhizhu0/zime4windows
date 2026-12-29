@@ -122,6 +122,10 @@ impl PlatformSettingsHooks for WindowsSettingsHooks {
         crate::clipboard_watch::set_clipboard_text(text)
     }
 
+    fn copy_image_file(&self, path: &std::path::Path) -> Result<(), String> {
+        crate::clipboard_watch::set_clipboard_image_from_png(path)
+    }
+
     fn commit_text_to_target(&self, text: &str) -> Result<(), String> {
         commit_to_last_target_window(text)
     }
@@ -187,8 +191,38 @@ impl SettingsUiPaths {
     }
 }
 
-const EDGE_DISABLED_FEATURES: &str = "OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,msEdgeWallet,msShopping,msEdgeSidebarV2,msProvenanceData,msEdgeFRE";
+const EDGE_DISABLED_FEATURES: &str = "OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,msEdgeWallet,msShopping,msEdgeSidebarV2,msProvenanceData,msEdgeFRE,msEdgeMouseGestureDefaultEnabled,msEdgeMouseGestureSupported";
 const LEGACY_TEMP_PROFILE_DIR: &str = "zime_settings_app_profile";
+
+/// Disable Microsoft Edge's shell-level right-click Mouse Gestures inside our isolated `--app`
+/// profile so right-drag inside the Image Editor performs stepless rotation instead of triggering
+/// Edge's blue gesture trail. Does NOT touch the user's normal Edge profile or registry.
+fn ensure_edge_profile_disables_mouse_gestures(profile_dir: &Path) {
+    let default_dir = profile_dir.join("Default");
+    let prefs_path = default_dir.join("Preferences");
+    let _ = std::fs::create_dir_all(&default_dir);
+    let mut root: serde_json::Value = std::fs::read_to_string(&prefs_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = root.as_object_mut() {
+        let edge_entry = obj
+            .entry("edge".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(edge_obj) = edge_entry.as_object_mut() {
+            let mg = edge_obj
+                .entry("mouse_gesture".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(mg_obj) = mg.as_object_mut() {
+                mg_obj.insert("enabled".to_string(), serde_json::Value::Bool(false));
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&root) {
+        let _ = std::fs::write(&prefs_path, json);
+    }
+}
 
 /// Migrate saved window placement from the legacy `%TEMP%\zime_settings_app_profile` directory
 /// into `<data_dir>\config\`, then remove the uncontrolled legacy directory best-effort.
@@ -246,6 +280,8 @@ fn build_edge_app_args(
         "--disk-cache-size=1".to_string(),
         "--media-cache-size=1".to_string(),
         "--aggressive-cache-discard".to_string(),
+        "--disable-pinch".to_string(),
+        "--overscroll-history-navigation=0".to_string(),
         format!("--disable-features={}", EDGE_DISABLED_FEATURES),
     ]);
     args
@@ -286,6 +322,7 @@ pub fn open_url_app_window(url: &str, width: u32, height: u32, data_dir: &Path) 
 
         let _ = std::fs::create_dir_all(&paths.config_dir);
         let _ = std::fs::create_dir_all(&paths.profile_dir);
+        ensure_edge_profile_disables_mouse_gestures(&paths.profile_dir);
         let (app_key, title_needle) = classify_app_window(url);
         let saved = load_window_placement(&paths.config_dir, app_key)
             .map(resolve_placement_for_monitors);
@@ -506,6 +543,8 @@ fn build_skin_editor_url(port: u16, skin_id: Option<&str>) -> String {
 fn classify_app_window(url: &str) -> (&'static str, &'static str) {
     if url.contains("/skin-editor") {
         ("skin_editor", "ZIME 皮肤编辑器")
+    } else if url.contains("/toolbox/image") {
+        ("image_editor", "ZIME 图片预览")
     } else if url.contains("/toolbox") {
         ("toolbox", "ZIME 小工具")
     } else {
@@ -620,17 +659,24 @@ fn resolve_placement_for_monitors(saved: SavedWindowPlacement) -> SavedWindowPla
 fn find_window_by_title(needle: &str) -> Option<HWND> {
     struct Search<'a> {
         needle: &'a str,
+        self_pid: u32,
         found: HWND,
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+        // Never match our own process's native popups (e.g. D2D `ToolboxWindow` titled "ZIME 小工具").
+        let state = &mut *(lparam.0 as *mut Search<'_>);
+        let mut pid = 0u32;
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == state.self_pid {
+            return BOOL(1);
+        }
         let mut buf = [0u16; 256];
         let len = GetWindowTextW(hwnd, &mut buf);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            let state = &mut *(lparam.0 as *mut Search<'_>);
             if title.contains(state.needle) {
                 state.found = hwnd;
                 return BOOL(0);
@@ -641,6 +687,7 @@ fn find_window_by_title(needle: &str) -> Option<HWND> {
 
     let mut state = Search {
         needle,
+        self_pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
         found: HWND::default(),
     };
     unsafe {
